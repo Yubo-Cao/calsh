@@ -282,44 +282,60 @@ def _notify(title, body, *, urgent="normal", actions=None,
         return None
 
 
-def _prompt_code(prompt="Enter the code shown on the originating site:",
+def _prompt_code(prompt="Enter the 3-digit code shown on the originating site:",
                  title="Duo verified push"):
     """Get a verification code from the user. Tries graphical dialogs in
     order (kdialog, zenity), falls back to terminal stdin. Returns the
-    stripped code string, or None if the user cancelled."""
+    sanitized code string, or None if the user cancelled.
+
+    Duo's verified-push codes are conventionally 3 decimal digits. We don't
+    hard-reject other shapes (deployments could change), but we strip
+    surrounding whitespace and warn if the result looks unusual."""
+    raw = None
     # kdialog --inputbox <text> [<init>]
-    if shutil.which("kdialog"):
+    if raw is None and shutil.which("kdialog"):
         try:
             out = subprocess.run(
                 ["kdialog", "--title", title, "--inputbox", prompt],
                 capture_output=True, text=True, timeout=600)
             if out.returncode == 0:
-                return (out.stdout.strip() or None)
-            return None  # user clicked Cancel
+                raw = out.stdout
+            else:
+                return None  # user clicked Cancel
         except Exception as e:
             print(f"kdialog failed: {e!r}", file=sys.stderr)
     # zenity --entry --title=... --text=...
-    if shutil.which("zenity"):
+    if raw is None and shutil.which("zenity"):
         try:
             out = subprocess.run(
                 ["zenity", "--entry", f"--title={title}", f"--text={prompt}"],
                 capture_output=True, text=True, timeout=600)
             if out.returncode == 0:
-                return (out.stdout.strip() or None)
-            return None
+                raw = out.stdout
+            else:
+                return None
         except Exception as e:
             print(f"zenity failed: {e!r}", file=sys.stderr)
     # Terminal fallback: only useful if duo listen is running in a real TTY.
-    if sys.stdin.isatty():
+    if raw is None and sys.stdin.isatty():
         try:
             print(f"{prompt} ", end="", flush=True, file=sys.stderr)
-            line = sys.stdin.readline()
-            return line.strip() or None
+            raw = sys.stdin.readline()
         except (EOFError, KeyboardInterrupt):
             return None
-    print(f"_prompt_code: no input method available (no kdialog/zenity, no tty)",
-          file=sys.stderr)
-    return None
+    if raw is None:
+        print("_prompt_code: no input method available "
+              "(no kdialog/zenity, no tty)", file=sys.stderr)
+        return None
+    code = raw.strip()
+    if not code:
+        return None
+    # Soft validation: Duo verified-push codes are typically 3 digits.
+    # Don't reject — just warn so misshapen input is visible in logs.
+    if not (code.isdigit() and len(code) == 3):
+        print(f"warning: code {code!r} is not the typical 3 decimal digits; "
+              "sending it anyway", file=sys.stderr)
+    return code
 
 
 def _play_alert():
@@ -381,8 +397,8 @@ def _drain(d, label="", *, notify=False, interactive=False,
             note_body = _format_body(app, host, detected_code, when)
             if not detected_code and prompt_code:
                 # Hint to the user that they'll be asked for a code next.
-                note_body = ("Click Approve, then type the code from the "
-                             "originating site.\n") + note_body
+                note_body = ("Click Approve, then type the 3-digit code "
+                             "from the originating site.\n") + note_body
             choice = _notify(
                 title=f"Duo push: {app}",
                 body=note_body,
@@ -405,7 +421,8 @@ def _drain(d, label="", *, notify=False, interactive=False,
             response_code = code or detected_code
             if answer == "approve" and not response_code and prompt_code:
                 response_code = _prompt_code(
-                    prompt=f"Enter the code shown by {app} on the originating site:",
+                    prompt=(f"Enter the 3-digit code shown by {app} on "
+                            f"the originating site:"),
                     title="Duo verified push")
                 if response_code is None:
                     # User cancelled the code dialog — treat as deny.

@@ -1,0 +1,73 @@
+# Architecture
+
+## The pieces
+
+```
++-----------------+
+|     calsh       |   Caltech-specific SSH wrapper. Backgrounds duo-approve,
+| (bash, ~80 LOC) |   then runs ssh with SSH_ASKPASS routing the Duo menu.
++--------+--------+
+         |
+         | invokes (also called directly by users)
+         v
++-----------------+
+|   duo-approve   |   Bounded single-shot Duo push approver. Calls duo-headless
+| (bash, ~50 LOC) |   watch with a finite timeout; exits on first approval.
++--------+--------+
+         |
+         | invokes (also called directly by users)
+         v
++-----------------+
+|       duo       |   Generalist Linux desktop wrapper. Subcommands:
+| (bash, ~70 LOC) |   listen, approve, deny, status, enroll.
++--------+--------+
+         |
+         | invokes (also callable directly)
+         v
++-----------------+
+|  duo-headless   |   Python CLI implementing the Duo v2 push protocol:
+| (python, ~400)  |   enroll, status, watch, listen, approve-once, deny-once.
++-----------------+
+         |
+         | RSA-2048 + SHA512 signed requests
+         v
+   api-XXXXXXXX.duosecurity.com
+```
+
+## On-demand, not always-on
+
+The single biggest design decision: this project does not run a daemon. The reasons are documented in [`examples/systemd/README.md`](../examples/systemd/README.md); the short version is "24/7 polling at 5-second intervals gets Duo accounts flagged in roughly three weeks."
+
+Instead, every entry point in the diagram above is **explicitly invoked** by something — a user typing `calsh`, an SSH wrapper detecting a Duo prompt, or a person running `duo listen` in a terminal because they're about to log in somewhere. The poller is bounded by a timeout (typically 60–300 s) and exits on first handled push. Volume against Duo's transaction endpoint is then proportional to actual login activity, which is what Duo's infrastructure expects from a real device.
+
+## Why three layers of bash + one Python CLI?
+
+- **`duo-headless` is Python** because the v2 push protocol involves RSA-2048 + SHA512 signing, base64-encoded headers, and HTTP — all of which are nightmarish in pure shell.
+- **`duo-approve` is bash** so it can be invoked from background subshells, askpass helpers, and other shell glue without paying a Python startup cost on every SSH.
+- **`duo` is bash** so the user-facing top-level command stays light and uniform with the rest of the tooling. It dispatches to `duo-headless` subcommands behind the scenes.
+- **`calsh` is bash** because it needs to muck with `SSH_ASKPASS`, file descriptors, and `trap` cleanup — territory bash handles fluently.
+
+## TTY-safe interactive auth
+
+A common gotcha when scripting around OpenSSH 2FA is preseeding stdin (`<<< "2\n"`) — this works for noninteractive commands but immediately closes the remote shell's stdin, making interactive `ssh` sessions unusable.
+
+`calsh` uses a different mechanism: `SSH_ASKPASS_REQUIRE=force` with a temp askpass script. OpenSSH consults the askpass helper for password/passphrase queries even when a TTY is present, but doesn't redirect the user's stdin into ssh. After auth, the user's TTY is attached to the remote shell normally. The trade-off: `calsh` is interactive-friendly but doesn't give you the desktop-alert fallback of `ssh-alert.sh`.
+
+## Verified push (number challenge) support
+
+Duo's "verified push" mode shows a 3-digit code on the originating site and asks the user to type it on the device. `duo-headless` parses this code out of the transaction's attributes (scanning common key names like `code`, `verification_code`, `step_up_code`, etc.) and shows it in the desktop notification body before the user clicks Approve. The Python source's `_extract_code` is intentionally permissive — different Duo deployments use different attribute keys, and we'd rather show a code we found than miss one we didn't recognize.
+
+## State files
+
+```
+~/.duo-headless/
+├── key.pem          # RSA-2048 private key (mode 600)
+├── response.json    # activation response: akey, pkey, customer_name, host
+└── .venv/           # python venv with pycryptodome + requests
+```
+
+Loss of `key.pem` or `response.json` means re-enrollment. They are not recoverable from the server. **Do not back these up to public storage.** Do back them up somewhere private if you don't want to deal with re-enrolling every time you reinstall your OS.
+
+## Linux only
+
+All notification + sound paths assume libnotify (`notify-send`) and PulseAudio/PipeWire (`paplay`). Both are universal on modern Linux desktops; neither exists on macOS or Windows. The core push/approve protocol works anywhere Python + requests + pycryptodome do, but the UX features are Linux-only by design and we are not interested in porting them.

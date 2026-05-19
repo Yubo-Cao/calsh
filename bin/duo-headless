@@ -1,0 +1,490 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pycryptodome>=3.20", "requests>=2.31"]
+# ///
+"""
+duo-headless: a headless Duo Mobile device for Linux desktops.
+
+Talks the v2 Duo push protocol against your enrolled deployment, with optional
+desktop notifications (libnotify / notify-send) and interactive Approve/Deny
+buttons. Supports verified-push challenges (the 3-digit code Duo shows on the
+device for the user to match against the originating site).
+
+State stored under ~/.duo-headless/{key.pem, response.json}.
+Protocol cribbed from falsidge/ruo (MIT) and revalo/duo-bypass.
+
+Linux only: assumes notify-send, paplay, and an XDG desktop session if you
+opt into --notify / --interactive. The core push/approve calls work
+everywhere Python + requests + pycryptodome do.
+
+Subcommands:
+  enroll <CODE-base64host>          Activate from raw code (what the QR encodes).
+  enroll --qr screenshot.png        Decode QR via `zbarimg`, then activate.
+  approve-once [--notify]           Drain pending tx and exit.
+  deny-once    [--notify]           Drain pending tx, denying each, then exit.
+  watch  [--timeout N] [--notify]   Poll until first tx handled or N seconds.
+         [--interactive]            Show Approve/Deny notification, wait for click.
+  listen [--timeout N]              Shorthand: watch --interactive --notify.
+  daemon [--interval N]             Poll forever (DEPRECATED — see README).
+  status                            Print device info from saved state.
+"""
+import argparse, base64, datetime, email.utils, json, os, pathlib, shutil
+import subprocess, sys, time, urllib.parse
+
+import requests
+from Crypto.Hash import SHA512
+from Crypto.PublicKey import RSA
+from Crypto.Signature import pkcs1_15
+
+STATE = pathlib.Path.home() / ".duo-headless"
+STATE.mkdir(exist_ok=True, mode=0o700)
+KEY = STATE / "key.pem"
+RESP = STATE / "response.json"
+
+
+class Duo:
+    def __init__(self):
+        self.key = None
+        self.host = None
+        self.akey = None
+        self.pkey = None
+        self.code = None
+        self.info = {}
+
+    def gen_key(self):
+        self.key = RSA.generate(2048)
+        KEY.write_bytes(self.key.export_key("PEM"))
+        os.chmod(KEY, 0o600)
+
+    def load(self):
+        self.key = RSA.import_key(KEY.read_bytes())
+        info = json.loads(RESP.read_text())
+        if "response" in info:
+            info = info["response"]
+        self.info = info
+        self.akey = info["akey"]
+        self.pkey = info["pkey"]
+        self.host = info.get("host")
+        if not self.host:
+            sys.exit("State file missing 'host'; re-enroll")
+
+    def save(self):
+        self.info["host"] = self.host
+        RESP.write_text(json.dumps(self.info, indent=2))
+        os.chmod(RESP, 0o600)
+
+    def parse_code(self, raw):
+        # New Universal Prompt form: https://m-XXXXXXXX.duosecurity.com/activate/CODE
+        # API host is the same domain with m- swapped for api-.
+        if raw.startswith("http") and "/activate/" in raw:
+            from urllib.parse import urlparse
+            u = urlparse(raw)
+            host = u.netloc
+            if host.startswith("m-"):
+                host = "api-" + host[2:]
+            self.host = host
+            self.code = u.path.rstrip("/").rsplit("/", 1)[-1]
+            return
+        # Old QR form: CODE-base64host  (ruo-style)
+        if "://" in raw:
+            raw = raw.rsplit("/", 1)[-1]
+        if "-" not in raw:
+            sys.exit(f"Code missing dash separator: {raw!r}")
+        c, h = raw.split("-", 1)
+        c, h = c.strip("<>"), h.strip("<>")
+        h += "=" * (-len(h) % 4)
+        self.code = c
+        self.host = base64.b64decode(h).decode("ascii")
+
+    def activate(self):
+        params = {
+            "customer_protocol": "1",
+            "pubkey": self.key.publickey().export_key("PEM").decode("ascii"),
+            "pkpush": "rsa-sha512",
+            "jailbroken": "false",
+            "architecture": "arm64",
+            "region": "US",
+            "app_id": "com.duosecurity.duomobile",
+            "full_disk_encryption": "true",
+            "passcode_status": "true",
+            "platform": "Android",
+            "app_version": "3.49.0",
+            "app_build_number": "323001",
+            "version": "11",
+            "manufacturer": "unknown",
+            "language": "en",
+            "model": "headless-cli",
+            "security_patch_level": "2021-02-01",
+        }
+        url = f"https://{self.host}/push/v2/activation/{self.code}"
+        r = requests.post(url, params=params, timeout=15)
+        r.raise_for_status()
+        body = r.json()
+        if body.get("stat") != "OK":
+            sys.exit(f"Activation rejected: {body}")
+        self.info = body["response"]
+        self.akey = self.info["akey"]
+        self.pkey = self.info["pkey"]
+        self.save()
+
+    def _sign(self, method, path, when, params):
+        msg = (
+            when + "\n" + method + "\n" + self.host.lower() + "\n"
+            + path + "\n" + urllib.parse.urlencode(params)
+        ).encode("ascii")
+        sig = pkcs1_15.new(self.key).sign(SHA512.new(msg))
+        token = base64.b64encode(sig).decode("ascii")
+        return "Basic " + base64.b64encode(
+            (self.pkey + ":" + token).encode("ascii")
+        ).decode("ascii")
+
+    def transactions(self):
+        path = "/push/v2/device/transactions"
+        params = {"akey": self.akey, "fips_status": "1",
+                  "hsm_status": "true", "pkpush": "rsa-sha512"}
+        when = email.utils.format_datetime(
+            datetime.datetime.now(datetime.timezone.utc))
+        headers = {"Authorization": self._sign("GET", path, when, params),
+                   "x-duo-date": when, "host": self.host}
+        return requests.get(f"https://{self.host}{path}", params=params,
+                            headers=headers, timeout=15).json()
+
+    def reply(self, urgid, answer):
+        path = "/push/v2/device/transactions/" + urgid
+        params = {"akey": self.akey, "answer": answer, "fips_status": "1",
+                  "hsm_status": "true", "pkpush": "rsa-sha512"}
+        when = email.utils.format_datetime(
+            datetime.datetime.now(datetime.timezone.utc))
+        headers = {"Authorization": self._sign("POST", path, when, params),
+                   "x-duo-date": when, "host": self.host, "txId": urgid}
+        return requests.post(f"https://{self.host}{path}", data=params,
+                             headers=headers, timeout=15).json()
+
+
+def decode_qr(path):
+    if not shutil.which("zbarimg"):
+        sys.exit("zbarimg not found; pacman -S zbar")
+    out = subprocess.run(["zbarimg", "--quiet", "--raw", path],
+                         capture_output=True, text=True)
+    if out.returncode != 0 or not out.stdout.strip():
+        sys.exit(f"zbarimg failed: {out.stderr or 'no QR found'}")
+    return out.stdout.strip().splitlines()[0]
+
+
+def cmd_enroll(args):
+    if KEY.exists() or RESP.exists():
+        sys.exit(f"State already in {STATE}; rm key.pem response.json to re-enroll")
+    if args.qr:
+        code = decode_qr(args.qr)
+        print(f"QR -> {code}")
+    else:
+        if not args.code:
+            sys.exit("provide CODE-host or --qr path.png")
+        code = args.code
+    d = Duo()
+    d.gen_key()
+    d.parse_code(code)
+    print(f"activating against {d.host} ...")
+    d.activate()
+    print(f"OK  pkey={d.pkey}  customer={d.info.get('customer_name', '?')}")
+    print(f"state -> {STATE}")
+
+
+def _flatten_attrs(attrs):
+    # Some deployments return list-of-{name,value}, others a flat dict.
+    if isinstance(attrs, dict):
+        return attrs
+    if isinstance(attrs, list):
+        out = {}
+        for item in attrs:
+            if isinstance(item, dict):
+                k = item.get("name") or item.get("key")
+                v = item.get("value")
+                if k is not None:
+                    out[k] = v
+        return out
+    return {}
+
+
+# Keys we treat as a verified-push verification code, normalized to lowercase
+# with underscores/spaces stripped. Different deployments use different names;
+# scan defensively.
+_CODE_KEYS = {
+    "code", "verificationcode", "pin", "stepupcode",
+    "numericalcode", "ovrcode", "displaycode",
+}
+
+
+def _extract_code(tx, attrs):
+    """Return the verified-push code shown on the originating site, or None."""
+    def _norm(s):
+        return str(s).lower().replace("_", "").replace(" ", "")
+    for k, v in attrs.items():
+        if v and _norm(k) in _CODE_KEYS:
+            return str(v)
+    for top_key in ("step_up_code_info", "verified_push_info", "display_data"):
+        info = tx.get(top_key)
+        if isinstance(info, dict):
+            for ik in ("correct_answer", "code", "value", "answer"):
+                v = info.get(ik)
+                if v:
+                    return str(v)
+        elif isinstance(info, str) and info.isdigit():
+            return info
+    return None
+
+
+def _summarize(tx):
+    """Build (app, host, code, time, full_attrs) for display."""
+    attrs = _flatten_attrs(tx.get("attributes"))
+    app = attrs.get("Application") or attrs.get("application") or "?"
+    host = attrs.get("HOST") or attrs.get("host") or attrs.get("Host") or "?"
+    when = attrs.get("Time") or attrs.get("time") or ""
+    code = _extract_code(tx, attrs)
+    return app, host, code, when, attrs
+
+
+def _notify(title, body, *, urgent="normal", actions=None,
+            icon="dialog-password", app_name="duo-headless",
+            timeout_ms=None):
+    """Fire notify-send. With actions=[(name,label), ...], block until the
+    user clicks one (or dismisses) and return the clicked NAME, or None on
+    dismissal / missing notify-send."""
+    if not shutil.which("notify-send"):
+        print(f"NOTIFY [{title}] {body}", file=sys.stderr)
+        return None
+    cmd = ["notify-send", "-a", app_name, "-u", urgent, "-i", icon]
+    if timeout_ms is not None:
+        cmd += ["-t", str(timeout_ms)]
+    if actions:
+        for name, label in actions:
+            cmd += ["-A", f"{name}={label}"]
+    cmd += [title, body]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=1800)
+        choice = out.stdout.strip()
+        return choice or None
+    except subprocess.TimeoutExpired:
+        return None
+    except Exception as e:
+        print(f"notify-send failed: {e!r}", file=sys.stderr)
+        return None
+
+
+def _play_alert():
+    """Play a short notification sound; ignore if unavailable."""
+    if not shutil.which("paplay"):
+        return
+    for snd in (
+        "/usr/share/sounds/freedesktop/stereo/bell.oga",
+        "/usr/share/sounds/freedesktop/stereo/message.oga",
+    ):
+        if os.path.exists(snd):
+            subprocess.Popen(["paplay", snd],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            return
+
+
+def _format_body(app, host, code, when):
+    parts = []
+    if code:
+        # Make the code the headline; KDE renders body-markup.
+        parts.append(f"<b>Code: {code}</b>")
+    parts.append(f"app: {app}")
+    if host and host != "?":
+        parts.append(f"host: {host}")
+    if when:
+        parts.append(when)
+    return "\n".join(parts)
+
+
+def _drain(d, label="", *, notify=False, interactive=False,
+           default_answer="approve", skip_urgids=None):
+    """Drain pending transactions.
+
+    notify=True       — emit a passive desktop notification per tx.
+    interactive=True  — show Approve/Deny buttons and wait for the user.
+                        Implies notify. Dismissal is recorded in skip_urgids
+                        so the same tx isn't re-prompted next poll.
+    default_answer    — what to send in non-interactive mode ("approve"|"deny").
+    """
+    r = d.transactions()
+    txs = r.get("response", {}).get("transactions", [])
+    handled = 0
+    for tx in txs:
+        urgid = tx["urgid"]
+        if skip_urgids is not None and urgid in skip_urgids:
+            continue
+        app, host, code, when, _attrs = _summarize(tx)
+
+        if interactive:
+            _play_alert()
+            choice = _notify(
+                title=f"Duo push: {app}",
+                body=_format_body(app, host, code, when),
+                urgent="critical",
+                actions=[("approve", "Approve"), ("deny", "Deny")],
+            )
+            if choice is None:
+                # User dismissed without choosing — leave the tx pending,
+                # but don't re-prompt for it again this session.
+                if skip_urgids is not None:
+                    skip_urgids.add(urgid)
+                print(f"{label}DISMISSED {urgid}  app={app} host={host}"
+                      + (f" code={code}" if code else ""))
+                continue
+            answer = "approve" if choice == "approve" else "deny"
+        else:
+            answer = default_answer
+            if notify:
+                _play_alert()
+                _notify(
+                    title=f"Duo push: {app}",
+                    body=_format_body(app, host, code, when),
+                    urgent="normal",
+                    timeout_ms=8000,
+                )
+
+        # Approve/deny FIRST — never let logging glitches block the auth path.
+        try:
+            resp = d.reply(urgid, answer)
+            ok = resp.get("stat") == "OK"
+        except Exception as e:
+            print(f"{label}{answer.upper()} FAILED {urgid}: {e!r}",
+                  file=sys.stderr)
+            continue
+        marker = answer.upper() if ok else f"{answer.upper()}_ERR"
+        extras = f" code={code}" if code else ""
+        print(f"{label}{marker} {urgid}  app={app} host={host}{extras}")
+        handled += 1
+    return handled
+
+
+def cmd_approve_once(args):
+    d = Duo(); d.load()
+    n = _drain(d, notify=args.notify, default_answer="approve")
+    if n == 0:
+        print("no pending tx")
+
+
+def cmd_deny_once(args):
+    d = Duo(); d.load()
+    n = _drain(d, notify=args.notify, default_answer="deny")
+    if n == 0:
+        print("no pending tx")
+
+
+def cmd_watch(args):
+    d = Duo(); d.load()
+    deadline = time.time() + args.timeout
+    mode = "interactive" if args.interactive else (
+        "notify" if args.notify else "auto-approve")
+    print(f"watching {d.host} for {args.timeout}s (poll every "
+          f"{args.interval}s, mode={mode})")
+    skip = set()
+    while time.time() < deadline:
+        try:
+            handled = _drain(d, notify=args.notify,
+                             interactive=args.interactive,
+                             default_answer="approve",
+                             skip_urgids=skip)
+            if handled:
+                return
+        except requests.RequestException as e:
+            print(f"poll err: {e}", file=sys.stderr)
+        time.sleep(args.interval)
+    print("timed out, no push received")
+
+
+def cmd_listen(args):
+    # Shorthand for `watch --interactive --notify` with a long default timeout
+    # suitable for sitting in a terminal waiting for any push.
+    args.interactive = True
+    args.notify = True
+    cmd_watch(args)
+
+
+def cmd_daemon(args):
+    print("WARNING: daemon mode polls 24/7 and has historically caused Duo "
+          "accounts to be flagged. Prefer `listen` (interactive) or "
+          "`approve-once` (on-demand). Continuing anyway because you asked.",
+          file=sys.stderr)
+    d = Duo(); d.load()
+    print(f"daemon: {d.host} every {args.interval}s")
+    while True:
+        try:
+            _drain(d, label=f"[{time.strftime('%H:%M:%S')}] ",
+                   notify=args.notify, default_answer="approve")
+        except requests.RequestException as e:
+            print(f"err: {e}", file=sys.stderr)
+        time.sleep(args.interval)
+
+
+def cmd_status(args):
+    d = Duo(); d.load()
+    print(f"host:     {d.host}")
+    print(f"pkey:     {d.pkey}")
+    print(f"customer: {d.info.get('customer_name', '?')}")
+    print(f"hotp_secret present: {bool(d.info.get('hotp_secret'))}")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    e = sub.add_parser("enroll")
+    e.add_argument("code", nargs="?")
+    e.add_argument("--qr", metavar="PNG")
+    e.set_defaults(func=cmd_enroll)
+
+    ao = sub.add_parser("approve-once",
+                        help="Approve any pending tx and exit.")
+    ao.add_argument("--notify", action="store_true",
+                    help="Emit a desktop notification per tx.")
+    ao.set_defaults(func=cmd_approve_once)
+
+    do = sub.add_parser("deny-once",
+                        help="Deny any pending tx and exit.")
+    do.add_argument("--notify", action="store_true",
+                    help="Emit a desktop notification per tx.")
+    do.set_defaults(func=cmd_deny_once)
+
+    sub.add_parser("status").set_defaults(func=cmd_status)
+
+    w = sub.add_parser(
+        "watch",
+        help="Poll until first tx handled or --timeout elapses.")
+    w.add_argument("--timeout", type=int, default=30)
+    w.add_argument("--interval", type=float, default=1.5)
+    w.add_argument("--notify", action="store_true",
+                   help="Emit a desktop notification per tx (passive).")
+    w.add_argument("--interactive", action="store_true",
+                   help="Show Approve/Deny buttons; wait for the user. "
+                        "Implies --notify.")
+    w.set_defaults(func=cmd_watch)
+
+    ls = sub.add_parser(
+        "listen",
+        help="Interactive desktop listener: notify + Approve/Deny buttons. "
+             "Shorthand for `watch --interactive --notify` with a long timeout.")
+    ls.add_argument("--timeout", type=int, default=300)
+    ls.add_argument("--interval", type=float, default=2.0)
+    ls.set_defaults(func=cmd_listen, notify=True, interactive=True)
+
+    dm = sub.add_parser(
+        "daemon",
+        help="DEPRECATED. Always-on polling; risks getting your Duo "
+             "account flagged. Use `listen` or `approve-once` instead.")
+    dm.add_argument("--interval", type=float, default=5.0)
+    dm.add_argument("--notify", action="store_true")
+    dm.set_defaults(func=cmd_daemon)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

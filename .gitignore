@@ -1,0 +1,22 @@
+# Personal state — never commit. Loss = re-enroll.
+.duo-headless/
+*.pem
+response.json
+*.qr.png
+duo-qr*.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local-only
+.env
+.envrc

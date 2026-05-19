@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# duo — Linux desktop wrapper for headless Duo Mobile (duo-headless).
+#
+# Subcommands:
+#   duo                    # alias for `duo listen` (interactive watcher)
+#   duo listen             # notify + Approve/Deny buttons, wait for push
+#   duo approve            # one-shot auto-approve any pending push (silent)
+#   duo deny               # one-shot deny any pending push
+#   duo status             # show enrollment info
+#   duo enroll --qr FILE   # enroll via activation-QR screenshot
+#   duo raw <subcmd>...    # pass-through to the underlying duo-headless CLI
+#
+# Auto-prefers ~/.duo-headless/.venv/bin/python (created by install.sh) for
+# portability across hosts where uv may not be installed. Falls back to the
+# script's `uv run --script` shebang if no venv exists.
+
+set -uo pipefail
+
+SCRIPT="$HOME/.local/bin/duo-headless"
+VENV_PY="$HOME/.duo-headless/.venv/bin/python"
+
+if [[ ! -r "$SCRIPT" ]]; then
+    echo "duo: $SCRIPT not found" >&2
+    exit 2
+fi
+
+if [[ -x "$VENV_PY" ]]; then
+    PY=("$VENV_PY" "$SCRIPT")
+else
+    PY=("$SCRIPT")
+fi
+
+cmd="${1:-listen}"
+case "$cmd" in
+    -h|--help|help)
+        cat <<USAGE
+duo — Linux desktop wrapper for headless Duo Mobile
+
+Usage:
+  duo [listen]               Interactive notifier: Approve/Deny on push
+  duo approve  [--notify]    Auto-approve any pending push (one-shot)
+  duo deny     [--notify]    Deny any pending push (one-shot)
+  duo status                 Show enrollment info
+  duo enroll --qr FILE.png   Enroll device from a Duo activation QR
+  duo raw <subcmd> ...       Run the underlying duo-headless CLI directly
+
+Linux only. Notifications require notify-send (libnotify). Sound via paplay.
+USAGE
+        ;;
+    listen)
+        shift
+        exec "${PY[@]}" listen "$@"
+        ;;
+    approve)
+        shift
+        exec "${PY[@]}" approve-once "$@"
+        ;;
+    deny)
+        shift
+        exec "${PY[@]}" deny-once "$@"
+        ;;
+    status|enroll)
+        exec "${PY[@]}" "$@"
+        ;;
+    raw)
+        shift
+        exec "${PY[@]}" "$@"
+        ;;
+    *)
+        # Unknown subcommand → forward to duo-headless so future additions
+        # there work without editing this wrapper.
+        exec "${PY[@]}" "$@"
+        ;;
+esac

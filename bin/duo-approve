@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# duo-approve — on-demand single-shot Duo push approver.
+#
+# Bounded wrapper around `duo-headless watch`: polls only until the first
+# pending push is approved (or --timeout seconds elapse), then exits. Use
+# this instead of an always-on polling daemon — see docs/ARCHITECTURE.md.
+#
+# Usage:
+#   duo-approve                  # default 90 s timeout, 2 s poll interval
+#   duo-approve 60               # 60 s timeout
+#   duo-approve 60 1.5           # 60 s timeout, 1.5 s poll interval
+#   SSH_DUO_QUIET=1 duo-approve  # suppress stdout (errors still go to stderr)
+#
+# Intended call sites:
+#   - Run in the background right before an SSH that will trigger a Duo push
+#     to your headless device.
+#   - `ssh-alert.sh` auto-spawns this when it detects a Duo prompt.
+#
+# Execution path: the duo-headless script ships with a `uv run --script`
+# shebang for convenience, but we prefer a dedicated venv at
+# ~/.duo-headless/.venv (more portable, works on hosts with broken or absent
+# uv). install.sh in this repo bootstraps the venv for you.
+#
+# Exit 0 on approval or clean timeout. Exit non-zero only on missing state
+# (re-enroll needed) or unhandled error.
+
+set -uo pipefail
+
+timeout=${1:-90}
+interval=${2:-2}
+
+script="$HOME/.local/bin/duo-headless"
+venv_py="$HOME/.duo-headless/.venv/bin/python"
+
+if [[ ! -r "$script" ]]; then
+    echo "duo-approve: $script not found" >&2
+    exit 2
+fi
+
+if [[ ! -r "$HOME/.duo-headless/key.pem" || ! -r "$HOME/.duo-headless/response.json" ]]; then
+    echo "duo-approve: no enrollment state in ~/.duo-headless — see docs/ENROLLMENT.md" >&2
+    exit 3
+fi
+
+# Prefer the venv (always works); fall back to uv shebang if no venv exists.
+if [[ -x "$venv_py" ]]; then
+    cmd=("$venv_py" "$script")
+else
+    cmd=("$script")
+fi
+
+if [[ "${SSH_DUO_QUIET:-0}" = "1" ]]; then
+    exec "${cmd[@]}" watch --timeout "$timeout" --interval "$interval" >/dev/null
+else
+    exec "${cmd[@]}" watch --timeout "$timeout" --interval "$interval"
+fi

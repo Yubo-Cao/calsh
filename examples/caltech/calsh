@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# calsh — SSH to Caltech HPC login host with on-demand Duo auto-approve.
+#
+# Usage:
+#   calsh                         # interactive shell on login.hpc.caltech.edu
+#   calsh 'squeue -u $USER'       # run a remote command, exit
+#   calsh -L 8888:localhost:8888  # any ssh flags pass through
+#   calsh -t hpc-89-37.cm.cluster nvidia-smi  # passes through to ssh
+#
+# How it works:
+#   1. Spawns one bounded `duo-approve` in the background — polls Duo only
+#      until the next pending push is approved or 60 s elapse, then exits.
+#      No always-on daemon, no spam.
+#   2. Runs `ssh caltech "$@"` with SSH_ASKPASS set to a temp helper that
+#      returns "2" (the headless Android device). SSH_ASKPASS_REQUIRE=force
+#      makes OpenSSH route the Duo "Passcode or option" menu through the
+#      helper without ever touching stdin — so your TTY stays attached for
+#      the interactive shell after auth.
+#
+# Env knobs:
+#   SSH_DUO_OPTION   (default 2)  — Duo menu option; set to 1 to force phone tap.
+#   SSH_DUO_APPROVE  (default 1)  — set to 0 to skip the background approver
+#                                    (e.g. when debugging or testing fallbacks).
+#
+# Exit code: passthrough from ssh.
+
+set -uo pipefail
+
+duo_option="${SSH_DUO_OPTION:-2}"
+
+# 1) Background single-shot approver. Detached so it survives even if the SSH
+#    finishes (or fails) before the push lands. Approves the first incoming
+#    push and exits; if nothing comes within 60 s it exits cleanly.
+if [[ "${SSH_DUO_APPROVE:-1}" != "0" \
+      && "$duo_option" = "2" \
+      && -x "$HOME/.local/bin/duo-approve" \
+      && -r "$HOME/.duo-headless/response.json" ]]; then
+    ( SSH_DUO_QUIET=1 "$HOME/.local/bin/duo-approve" 60 2 \
+          >/dev/null 2>&1 & ) </dev/null
+fi
+
+# 2) Askpass helper that answers the Duo menu without consuming stdin.
+askpass=$(mktemp -t calsh-askpass.XXXXXX)
+trap 'rm -f "$askpass"' EXIT
+cat > "$askpass" <<EOF
+#!/usr/bin/env sh
+printf '%s\n' "$duo_option"
+EOF
+chmod 700 "$askpass"
+
+# 3) Hand off to ssh. TTY stays attached for the interactive case; askpass
+#    handles the Duo prompt; duo-approve in the background settles the push.
+env \
+    DISPLAY="${DISPLAY:-:0}" \
+    SSH_ASKPASS="$askpass" \
+    SSH_ASKPASS_REQUIRE=force \
+    ssh caltech "$@"

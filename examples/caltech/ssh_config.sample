@@ -1,0 +1,22 @@
+# Sample ~/.ssh/config block for Caltech HPC.
+# Adjust the User to your Caltech UID; key auth assumed.
+
+Host caltech
+    HostName login.hpc.caltech.edu
+    User YOUR_UID
+    IdentityFile ~/.ssh/id_ed25519
+
+    # Multiplexing makes follow-up SSHs reuse the auth channel, so Duo only
+    # fires on the first connection in a 10-minute window. Big quality-of-life
+    # boost on top of calsh.
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 10m
+
+# Compute nodes hop through the login host. Only succeeds when you have an
+# active job on the target node (pam_slurm_adopt gate). Auth re-uses the
+# login-host channel, no extra Duo prompt.
+Host hpc-*.cm.cluster
+    ProxyJump caltech
+    User YOUR_UID
+    IdentityFile ~/.ssh/id_ed25519

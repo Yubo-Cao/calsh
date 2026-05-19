@@ -51,7 +51,13 @@ The signature is base64-encoded and concatenated as `pkey:signature`, then the w
 
 `POST /push/v2/device/transactions/{urgid}` with `answer=approve` or `answer=deny`. The `txId` header echoes `urgid`. The response's `stat` field is `"OK"` on success.
 
-For verified push (the 3-digit number challenge), we currently send the same `answer=approve` and display the code via desktop notification so the user can confirm it matches what they see on the originating site. The protocol may also expect the code in the response body for fully-verified flow; this is best-effort and may need tweaking against specific deployments. Patches welcome.
+For verified push there are two sub-flows we support, and one open question:
+
+1. **Number-match (code displayed on the device)** — Duo includes the code in the transaction payload. `_extract_code` finds it (scanning common key names like `code`, `verification_code`, `step_up_code`); we render it in the notification body. The user confirms it matches the originating site and clicks Approve. On approve, we POST `answer=approve` and include the detected code under several plausible parameter names (`txid_code`, `step_up_code`, `pin_data`, `verification_code`) — extras are ignored by the server, so this is safe defensiveness against deployment variation.
+
+2. **Code-entry (code displayed on the originating site, user types it into the device)** — the transaction does *not* include the code (the whole security point is that the user must have access to the originating site to read it). In this flow, `--prompt-code` (set automatically by `duo listen`) opens a `kdialog`/`zenity` input box after the user clicks Approve. The user types the code from the browser; we POST `answer=approve` with that code under the same defensive set of parameter keys.
+
+**Open question:** the exact parameter name Duo's server actually validates against may vary by deployment, and our defensive multi-key submission is best-effort. If your deployment rejects approved verified pushes, the first thing to check is which key your Duo backend expects — instrument `Duo.reply()` to print the params, capture a real verified-push response, and trim the param set accordingly. Patches welcome.
 
 ## Regions and customer prefixes
 

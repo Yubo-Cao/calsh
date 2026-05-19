@@ -150,10 +150,19 @@ class Duo:
         return requests.get(f"https://{self.host}{path}", params=params,
                             headers=headers, timeout=15).json()
 
-    def reply(self, urgid, answer):
+    def reply(self, urgid, answer, code=None):
+        """POST the user's response. If ``code`` is supplied (verified push),
+        include it under several plausible parameter names since different
+        Duo deployments use different keys. Extra params don't hurt plain
+        push (the server ignores unknown keys)."""
         path = "/push/v2/device/transactions/" + urgid
         params = {"akey": self.akey, "answer": answer, "fips_status": "1",
                   "hsm_status": "true", "pkpush": "rsa-sha512"}
+        if code:
+            params["txid_code"] = code
+            params["step_up_code"] = code
+            params["pin_data"] = code
+            params["verification_code"] = code
         when = email.utils.format_datetime(
             datetime.datetime.now(datetime.timezone.utc))
         headers = {"Authorization": self._sign("POST", path, when, params),
@@ -273,6 +282,46 @@ def _notify(title, body, *, urgent="normal", actions=None,
         return None
 
 
+def _prompt_code(prompt="Enter the code shown on the originating site:",
+                 title="Duo verified push"):
+    """Get a verification code from the user. Tries graphical dialogs in
+    order (kdialog, zenity), falls back to terminal stdin. Returns the
+    stripped code string, or None if the user cancelled."""
+    # kdialog --inputbox <text> [<init>]
+    if shutil.which("kdialog"):
+        try:
+            out = subprocess.run(
+                ["kdialog", "--title", title, "--inputbox", prompt],
+                capture_output=True, text=True, timeout=600)
+            if out.returncode == 0:
+                return (out.stdout.strip() or None)
+            return None  # user clicked Cancel
+        except Exception as e:
+            print(f"kdialog failed: {e!r}", file=sys.stderr)
+    # zenity --entry --title=... --text=...
+    if shutil.which("zenity"):
+        try:
+            out = subprocess.run(
+                ["zenity", "--entry", f"--title={title}", f"--text={prompt}"],
+                capture_output=True, text=True, timeout=600)
+            if out.returncode == 0:
+                return (out.stdout.strip() or None)
+            return None
+        except Exception as e:
+            print(f"zenity failed: {e!r}", file=sys.stderr)
+    # Terminal fallback: only useful if duo listen is running in a real TTY.
+    if sys.stdin.isatty():
+        try:
+            print(f"{prompt} ", end="", flush=True, file=sys.stderr)
+            line = sys.stdin.readline()
+            return line.strip() or None
+        except (EOFError, KeyboardInterrupt):
+            return None
+    print(f"_prompt_code: no input method available (no kdialog/zenity, no tty)",
+          file=sys.stderr)
+    return None
+
+
 def _play_alert():
     """Play a short notification sound; ignore if unavailable."""
     if not shutil.which("paplay"):
@@ -302,7 +351,8 @@ def _format_body(app, host, code, when):
 
 
 def _drain(d, label="", *, notify=False, interactive=False,
-           default_answer="approve", skip_urgids=None):
+           default_answer="approve", skip_urgids=None,
+           code=None, prompt_code=False):
     """Drain pending transactions.
 
     notify=True       — emit a passive desktop notification per tx.
@@ -310,6 +360,12 @@ def _drain(d, label="", *, notify=False, interactive=False,
                         Implies notify. Dismissal is recorded in skip_urgids
                         so the same tx isn't re-prompted next poll.
     default_answer    — what to send in non-interactive mode ("approve"|"deny").
+    code              — explicit verification code for verified push. If set,
+                        used verbatim and prompt_code is ignored.
+    prompt_code       — for verified-push flows where the originating site
+                        displays the code (and the user is expected to type
+                        it into the device), spawn a graphical dialog
+                        (kdialog/zenity, with stdin fallback) on Approve.
     """
     r = d.transactions()
     txs = r.get("response", {}).get("transactions", [])
@@ -318,13 +374,18 @@ def _drain(d, label="", *, notify=False, interactive=False,
         urgid = tx["urgid"]
         if skip_urgids is not None and urgid in skip_urgids:
             continue
-        app, host, code, when, _attrs = _summarize(tx)
+        app, host, detected_code, when, _attrs = _summarize(tx)
 
         if interactive:
             _play_alert()
+            note_body = _format_body(app, host, detected_code, when)
+            if not detected_code and prompt_code:
+                # Hint to the user that they'll be asked for a code next.
+                note_body = ("Click Approve, then type the code from the "
+                             "originating site.\n") + note_body
             choice = _notify(
                 title=f"Duo push: {app}",
-                body=_format_body(app, host, code, when),
+                body=note_body,
                 urgent="critical",
                 actions=[("approve", "Approve"), ("deny", "Deny")],
             )
@@ -334,30 +395,50 @@ def _drain(d, label="", *, notify=False, interactive=False,
                 if skip_urgids is not None:
                     skip_urgids.add(urgid)
                 print(f"{label}DISMISSED {urgid}  app={app} host={host}"
-                      + (f" code={code}" if code else ""))
+                      + (f" code={detected_code}" if detected_code else ""))
                 continue
             answer = "approve" if choice == "approve" else "deny"
+            # Resolve the code to send (in order of preference):
+            #   1. caller-supplied --code
+            #   2. code embedded in the transaction (auto-detected)
+            #   3. interactive prompt (for type-into-app verified push)
+            response_code = code or detected_code
+            if answer == "approve" and not response_code and prompt_code:
+                response_code = _prompt_code(
+                    prompt=f"Enter the code shown by {app} on the originating site:",
+                    title="Duo verified push")
+                if response_code is None:
+                    # User cancelled the code dialog — treat as deny.
+                    answer = "deny"
+                    print(f"{label}CODE_CANCELLED {urgid}  app={app} host={host}",
+                          file=sys.stderr)
         else:
             answer = default_answer
+            response_code = code or detected_code
             if notify:
                 _play_alert()
                 _notify(
                     title=f"Duo push: {app}",
-                    body=_format_body(app, host, code, when),
+                    body=_format_body(app, host, detected_code, when),
                     urgent="normal",
                     timeout_ms=8000,
                 )
 
         # Approve/deny FIRST — never let logging glitches block the auth path.
         try:
-            resp = d.reply(urgid, answer)
+            resp = d.reply(urgid, answer,
+                           code=response_code if answer == "approve" else None)
             ok = resp.get("stat") == "OK"
         except Exception as e:
             print(f"{label}{answer.upper()} FAILED {urgid}: {e!r}",
                   file=sys.stderr)
             continue
         marker = answer.upper() if ok else f"{answer.upper()}_ERR"
-        extras = f" code={code}" if code else ""
+        extras = ""
+        if response_code:
+            extras += f" code={response_code}"
+        elif detected_code:
+            extras += f" detected_code={detected_code}"
         print(f"{label}{marker} {urgid}  app={app} host={host}{extras}")
         handled += 1
     return handled
@@ -365,7 +446,8 @@ def _drain(d, label="", *, notify=False, interactive=False,
 
 def cmd_approve_once(args):
     d = Duo(); d.load()
-    n = _drain(d, notify=args.notify, default_answer="approve")
+    n = _drain(d, notify=args.notify, default_answer="approve",
+               code=getattr(args, "code", None))
     if n == 0:
         print("no pending tx")
 
@@ -390,7 +472,9 @@ def cmd_watch(args):
             handled = _drain(d, notify=args.notify,
                              interactive=args.interactive,
                              default_answer="approve",
-                             skip_urgids=skip)
+                             skip_urgids=skip,
+                             code=getattr(args, "code", None),
+                             prompt_code=getattr(args, "prompt_code", False))
             if handled:
                 return
         except requests.RequestException as e:
@@ -400,10 +484,11 @@ def cmd_watch(args):
 
 
 def cmd_listen(args):
-    # Shorthand for `watch --interactive --notify` with a long default timeout
-    # suitable for sitting in a terminal waiting for any push.
+    # Shorthand for `watch --interactive --notify --prompt-code` with a long
+    # default timeout suitable for sitting in a terminal waiting for any push.
     args.interactive = True
     args.notify = True
+    args.prompt_code = True
     cmd_watch(args)
 
 
@@ -444,6 +529,9 @@ def main():
                         help="Approve any pending tx and exit.")
     ao.add_argument("--notify", action="store_true",
                     help="Emit a desktop notification per tx.")
+    ao.add_argument("--code", default=None,
+                    help="Verification code for verified push "
+                         "(when the originating site shows a number).")
     ao.set_defaults(func=cmd_approve_once)
 
     do = sub.add_parser("deny-once",
@@ -464,15 +552,26 @@ def main():
     w.add_argument("--interactive", action="store_true",
                    help="Show Approve/Deny buttons; wait for the user. "
                         "Implies --notify.")
+    w.add_argument("--code", default=None,
+                   help="Verification code for verified push "
+                        "(when the originating site shows a number).")
+    w.add_argument("--prompt-code", action="store_true",
+                   help="In interactive mode, after Approve, prompt for the "
+                        "verification code via kdialog/zenity/stdin. Use this "
+                        "for type-the-code-into-the-app verified push.")
     w.set_defaults(func=cmd_watch)
 
     ls = sub.add_parser(
         "listen",
-        help="Interactive desktop listener: notify + Approve/Deny buttons. "
-             "Shorthand for `watch --interactive --notify` with a long timeout.")
+        help="Interactive desktop listener: notify + Approve/Deny buttons "
+             "+ prompt for verified-push code. Shorthand for `watch "
+             "--interactive --notify --prompt-code` with a long timeout.")
     ls.add_argument("--timeout", type=int, default=300)
     ls.add_argument("--interval", type=float, default=2.0)
-    ls.set_defaults(func=cmd_listen, notify=True, interactive=True)
+    ls.add_argument("--code", default=None,
+                    help="Skip the code prompt and use this code verbatim.")
+    ls.set_defaults(func=cmd_listen, notify=True, interactive=True,
+                    prompt_code=True)
 
     dm = sub.add_parser(
         "daemon",

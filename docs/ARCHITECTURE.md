@@ -55,7 +55,13 @@ A common gotcha when scripting around OpenSSH 2FA is preseeding stdin (`<<< "2\n
 
 ## Verified push (number challenge) support
 
-Duo's "verified push" mode shows a 3-digit code on the originating site and asks the user to type it on the device. `duo-headless` parses this code out of the transaction's attributes (scanning common key names like `code`, `verification_code`, `step_up_code`, etc.) and shows it in the desktop notification body before the user clicks Approve. The Python source's `_extract_code` is intentionally permissive — different Duo deployments use different attribute keys, and we'd rather show a code we found than miss one we didn't recognize.
+Duo has two verified-push variants:
+
+1. **Number-match** — the push payload includes a code; the device displays it; the user confirms it matches the originating site by tapping Approve. `_extract_code` scans the transaction attributes (`code`, `verification_code`, `step_up_code`, etc.) and renders the result in the notification body. Permissive on purpose: different deployments use different key names, and we'd rather show a code we found than miss one we didn't recognize.
+
+2. **Code-entry** — the originating site shows the code; the device asks the user to *type* it; the user has to physically read it off the browser. The transaction does *not* include the code (that would defeat the security purpose). For this flow `duo listen` sets `--prompt-code`: after the user clicks Approve, a `kdialog`/`zenity` input box pops up to collect the code. Cancel → treated as Deny.
+
+Both flows POST `answer=approve` with the code attached under several plausible parameter names (`txid_code`, `step_up_code`, `pin_data`, `verification_code`). Plain push ignores extras. See [docs/PROTOCOL.md](PROTOCOL.md) for the protocol-level details and known unknowns.
 
 ## State files
 

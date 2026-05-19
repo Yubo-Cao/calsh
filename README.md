@@ -41,15 +41,24 @@ watching api-XXXXXXXX.duosecurity.com for 300s (poll every 2.0s, mode=interactiv
 
 …then a system notification pops up showing the requesting service, host, and (for verified push) the 3-digit code, with Approve / Deny buttons. Click Approve → login goes through.
 
-**Verified push (number challenge):**
+**Verified push — both flavors:**
 
-The KDE/Gnome notification body renders as:
+Duo has two verified-push variants. `duo listen` handles both:
 
-> **Code: 47**
-> app: Caltech HPC
-> host: login.hpc.caltech.edu
+1. **Code shown on the device (number-match)** — the push includes a 3-digit code; the notification body renders it boldly so you can confirm it matches the originating site before clicking Approve:
 
-You read the same `47` off the originating browser page, confirm it matches, click Approve. Same security model as the official app; nicer UX on Linux.
+   > **Code: 47**
+   > app: Caltech HPC
+   > host: login.hpc.caltech.edu
+
+2. **Code typed into the device** — the originating site shows the code, you have to enter it. On Approve, a `kdialog` / `zenity` input box pops up:
+
+   > Enter the code shown by *Caltech HPC* on the originating site:
+   > [          ] [Cancel] [OK]
+
+   You read the code off the browser, type it in, hit OK. `duo listen` POSTs `approve` with the code under the right Duo parameter names. Cancel → deny.
+
+You can also bypass the prompt with `duo approve --code 47` if you already know it.
 
 ## Install
 

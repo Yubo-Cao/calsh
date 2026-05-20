@@ -8,14 +8,23 @@
 #   calsh -t hpc-89-37.cm.cluster nvidia-smi  # passes through to ssh
 #
 # How it works:
-#   1. Spawns one bounded `duo-approve` in the background — polls Duo only
-#      until the next pending push is approved or 60 s elapse, then exits.
-#      No always-on daemon, no spam.
+#   0. Fast path — if `ssh -O check caltech` finds a live ControlMaster
+#      socket, we exec straight to ssh. No Duo machinery, no API hits, no
+#      push. This is the steady state when ControlMaster+ControlPersist are
+#      set up correctly: ONE push per ControlPersist window (e.g. one per
+#      day with `ControlPersist 24h`), zero on every subsequent calsh.
+#   1. Slow path — no live master, so we spawn one bounded `duo-approve` in
+#      the background (polls Duo only until the first pending push is
+#      approved or 60 s elapse, then exits — no always-on daemon).
 #   2. Runs `ssh caltech "$@"` with SSH_ASKPASS set to a temp helper that
 #      returns "2" (the headless Android device). SSH_ASKPASS_REQUIRE=force
 #      makes OpenSSH route the Duo "Passcode or option" menu through the
 #      helper without ever touching stdin — so your TTY stays attached for
 #      the interactive shell after auth.
+#   We also `mkdir -p` the ControlPath directory if it doesn't exist —
+#   without it OpenSSH silently falls back to non-multiplexed mode and you
+#   get a fresh Duo push on every connection (which is how accounts get
+#   flagged).
 #
 # Env knobs:
 #   SSH_DUO_OPTION   (default 2)  — Duo menu option; set to 1 to force phone tap.
@@ -27,6 +36,26 @@
 set -uo pipefail
 
 duo_option="${SSH_DUO_OPTION:-2}"
+
+# Make sure the ControlMaster socket dir exists; missing dir causes OpenSSH
+# to silently fall back to non-multiplexed mode (every connection re-triggers
+# Duo). This single mkdir is the difference between "one push per day" and
+# "one push per ssh invocation" — see the postmortem at the bottom of the
+# Caltech example README.
+cm_path=$(ssh -G caltech 2>/dev/null | awk '/^controlpath /{print $2; exit}')
+if [[ -n "$cm_path" ]]; then
+    cm_dir=$(dirname "$cm_path")
+    [[ -d "$cm_dir" ]] || mkdir -p "$cm_dir"
+fi
+
+# Fast path: if a multiplex master is already alive, skip the Duo machinery
+# entirely. The kernel will hand this ssh to the existing master, no auth
+# happens, no Duo push fires, and we don't pointlessly hit the Duo API.
+if ssh -O check caltech 2>/dev/null; then
+    exec ssh caltech "$@"
+fi
+
+# Slow path: cold connection. We're going to trigger a Duo push.
 
 # 1) Background single-shot approver. Detached so it survives even if the SSH
 #    finishes (or fails) before the push lands. Approves the first incoming

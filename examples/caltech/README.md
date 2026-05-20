@@ -35,7 +35,30 @@ calsh -L 8888:localhost:8888         # port forward, any ssh flags work
 calsh -t hpc-89-37.cm.cluster htop   # passes through to ssh
 ```
 
-The first invocation in a window triggers a Duo push that `duo-approve` handles in the background; subsequent invocations within `ControlPersist` reuse the existing channel and skip Duo entirely.
+The first invocation in a window triggers a Duo push that `duo-approve` handles in the background; subsequent invocations within `ControlPersist` reuse the existing channel and skip Duo entirely. `calsh` checks `ssh -O check caltech` up-front and exec's straight to ssh when a master is alive — no `duo-approve` spawn, no Duo API hits, just the multiplexed connection.
+
+### ControlMaster gotcha
+
+If you find that *every* `calsh` invocation triggers a fresh Duo push (instead of just the first one of the day), the most common cause is that the ControlPath parent directory doesn't exist. OpenSSH **silently** falls back to non-multiplexed mode when it can't open the socket file's parent — no warning, no error, just a fresh handshake every time. With a Duo-gated host that means a fresh push every time, which is exactly the path to getting your account flagged.
+
+Fix:
+
+```
+mkdir -p ~/.ssh/cm && chmod 700 ~/.ssh/cm
+```
+
+`calsh` does this `mkdir -p` itself before each invocation now, so if you're using the wrapper from this repo it's not a worry. But if you copy the SSH config into a context where you're using plain `ssh`, make sure the directory exists.
+
+A useful sanity check:
+
+```
+$ ssh -O check caltech
+Master running (pid=12345)        # ← good
+# OR
+Control socket connect(...): No such file or directory   # ← no master, will trigger Duo
+```
+
+`ControlPersist 24h` (or `yes` for forever) makes the master stick around across logouts so a single morning Duo push covers the whole day.
 
 ## How it works (one screen)
 

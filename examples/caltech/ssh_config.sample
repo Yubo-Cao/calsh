@@ -7,11 +7,17 @@ Host caltech
     IdentityFile ~/.ssh/id_ed25519
 
     # Multiplexing makes follow-up SSHs reuse the auth channel, so Duo only
-    # fires on the first connection in a 10-minute window. Big quality-of-life
-    # boost on top of calsh.
+    # fires on the first connection in the ControlPersist window. Big
+    # quality-of-life boost on top of calsh — and critically, prevents you
+    # from hitting Duo's rate-limiter or anomaly detector.
+    #
+    # CRITICAL: ~/.ssh/cm/ must exist! OpenSSH silently falls back to
+    # non-multiplexed mode if the ControlPath parent directory is missing.
+    # Run once: `mkdir -p ~/.ssh/cm && chmod 700 ~/.ssh/cm`
+    # (calsh does this mkdir for you, but plain `ssh` does not.)
     ControlMaster auto
-    ControlPath ~/.ssh/cm-%r@%h:%p
-    ControlPersist 10m
+    ControlPath ~/.ssh/cm/%r@%h:%p
+    ControlPersist 24h
 
 # Compute nodes hop through the login host. Only succeeds when you have an
 # active job on the target node (pam_slurm_adopt gate). Auth re-uses the

@@ -27,10 +27,14 @@ Subcommands:
          [--interactive]            Show Approve/Deny notification, wait for click.
   listen [--timeout N]              Shorthand: watch --interactive --notify.
   daemon [--interval N]             Poll forever (DEPRECATED — see README).
+  passcode [--peek] [--resync N]    Generate the next HOTP passcode (RFC 4226)
+                                    from the enrolled hotp_secret. Use when
+                                    the login prompt asks for a code instead
+                                    of (or in addition to) a push.
   status                            Print device info from saved state.
 """
-import argparse, base64, datetime, email.utils, json, os, pathlib, shutil
-import subprocess, sys, time, urllib.parse
+import argparse, base64, datetime, email.utils, hashlib, hmac, json
+import os, pathlib, shutil, struct, subprocess, sys, time, urllib.parse
 
 import requests
 from Crypto.Hash import SHA512
@@ -41,6 +45,37 @@ STATE = pathlib.Path.home() / ".duo-headless"
 STATE.mkdir(exist_ok=True, mode=0o700)
 KEY = STATE / "key.pem"
 RESP = STATE / "response.json"
+HOTP_COUNTER = STATE / "hotp_counter"  # per-device, plain int, atomic rewrite
+
+
+def _hotp(secret_bytes, counter, digits=6):
+    """RFC 4226 HOTP. secret_bytes is the raw HMAC key; counter is the
+    monotonically increasing event counter."""
+    msg = struct.pack(">Q", counter)
+    h = hmac.new(secret_bytes, msg, hashlib.sha1).digest()
+    offset = h[-1] & 0x0f
+    code = ((h[offset]     & 0x7f) << 24
+            | (h[offset+1] & 0xff) << 16
+            | (h[offset+2] & 0xff) <<  8
+            | (h[offset+3] & 0xff))
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+def _read_hotp_counter():
+    if not HOTP_COUNTER.exists():
+        return 0
+    try:
+        return int(HOTP_COUNTER.read_text().strip() or "0")
+    except ValueError:
+        return 0
+
+
+def _write_hotp_counter(n):
+    HOTP_COUNTER.write_text(str(int(n)))
+    try:
+        HOTP_COUNTER.chmod(0o600)
+    except OSError:
+        pass
 
 
 class Duo:
@@ -538,6 +573,39 @@ def cmd_status(args):
     print(f"pkey:     {d.pkey}")
     print(f"customer: {d.info.get('customer_name', '?')}")
     print(f"hotp_secret present: {bool(d.info.get('hotp_secret'))}")
+    print(f"hotp counter (next code uses this+1): {_read_hotp_counter()}")
+
+
+def cmd_passcode(args):
+    """Generate the next HOTP passcode and print it to stdout. Bumps the
+    local counter on each call (unless --peek). If the Duo server rejects
+    the code because the counter drifted, --resync N sets the local counter
+    so the next generated code uses counter N+1."""
+    d = Duo(); d.load()
+    secret = d.info.get("hotp_secret")
+    if not secret:
+        sys.exit("no hotp_secret in enrollment state — re-enroll the device "
+                 "to get one (some very old enrollments lack it).")
+    secret_bytes = secret.encode("ascii")
+
+    if args.resync is not None:
+        _write_hotp_counter(args.resync)
+        print(f"counter set to {args.resync}", file=sys.stderr)
+
+    counter = _read_hotp_counter() + 1
+    code = _hotp(secret_bytes, counter)
+
+    if not args.peek:
+        _write_hotp_counter(counter)
+
+    # Code on stdout (pipeable), metadata on stderr.
+    print(code)
+    note = f"counter={counter}"
+    if args.peek:
+        note += " (peek — counter NOT advanced)"
+    note += ("; Duo accepts a window of ~10 codes ahead, so a missed code "
+            "auto-resyncs the next time you authenticate")
+    print(note, file=sys.stderr)
 
 
 def main():
@@ -565,6 +633,20 @@ def main():
     do.set_defaults(func=cmd_deny_once)
 
     sub.add_parser("status").set_defaults(func=cmd_status)
+
+    pc = sub.add_parser(
+        "passcode",
+        help="Generate the next HOTP passcode (RFC 4226) from the enrolled "
+             "hotp_secret. For Duo prompts that ask you to type a code "
+             "instead of (or in addition to) approving a push.")
+    pc.add_argument("--peek", action="store_true",
+                    help="Print the next code without advancing the counter "
+                         "(use the code, but don't 'consume' it locally).")
+    pc.add_argument("--resync", type=int, default=None, metavar="N",
+                    help="Manually set the local counter to N before "
+                         "generating. Use when the Duo server rejects codes "
+                         "because the local counter has drifted ahead.")
+    pc.set_defaults(func=cmd_passcode)
 
     w = sub.add_parser(
         "watch",

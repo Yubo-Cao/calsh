@@ -16,7 +16,7 @@ If you SSH into a Duo-protected host a dozen times a day, [calsh](examples/calte
 A small toolkit that turns your Linux desktop into a registered Duo Mobile device. Once enrolled (5 minutes, see [`docs/ENROLLMENT.md`](docs/ENROLLMENT.md)), Duo pushes for your account can be approved by your laptop instead of your phone:
 
 - **`calsh`** — Caltech HPC SSH wrapper. The headline command.
-- **`duo`** — generalist Linux desktop wrapper. Subcommands: `listen` (interactive notifier), `approve`, `deny`, `status`, `enroll`.
+- **`duo`** — generalist Linux desktop wrapper. Subcommands: `listen` (interactive notifier), `approve`, `deny`, `passcode` (HOTP code generator for "type the code" prompts), `status`, `enroll`.
 - **`duo-approve`** — bounded single-shot auto-approver, the building block under `calsh` and similar SSH wrappers.
 - **`duo-headless`** — the Python CLI that speaks Duo's v2 push protocol.
 
@@ -59,6 +59,18 @@ Duo has two verified-push variants. `duo listen` handles both:
    You read the code off the browser, type it in, hit OK. `duo listen` POSTs `approve` with the code under the right Duo parameter names. Cancel → deny.
 
 You can also bypass the prompt with `duo approve --code 47` if you already know it.
+
+**HOTP passcode (for "type a code" prompts):**
+
+Some Duo prompts ask you to type a 6-digit code instead of (or in addition to) approving a push — older SSH banners, the "Passcode" option on the Universal Prompt, web logins where push is unavailable, etc. The activation response already gives us the HMAC secret for HOTP; `duo passcode` exposes it:
+
+```
+$ duo passcode
+447293
+counter=12; Duo accepts a window of ~10 codes ahead, so a missed code auto-resyncs the next time you authenticate
+```
+
+Counter is persisted in `~/.duo-headless/hotp_counter`. If it drifts ahead of the server (you generated codes without using them and then generated >10 more), `duo passcode --resync N` rewinds the local counter. `--peek` shows the next code without advancing.
 
 ## Install
 

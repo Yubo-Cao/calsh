@@ -6,13 +6,14 @@
 #   duo listen             # notify + Approve/Deny buttons, wait for push
 #   duo approve            # one-shot auto-approve any pending push (silent)
 #   duo deny               # one-shot deny any pending push
+#   duo passcode           # print the next HOTP code (for "type a passcode" prompts)
 #   duo status             # show enrollment info
 #   duo enroll --qr FILE   # enroll via activation-QR screenshot
 #   duo raw <subcmd>...    # pass-through to the underlying duo-headless CLI
 #
-# Auto-prefers ~/.duo-headless/.venv/bin/python (created by install.sh) for
-# portability across hosts where uv may not be installed. Falls back to the
-# script's `uv run --script` shebang if no venv exists.
+# Auto-prefers ~/.duo-headless/.venv/bin/python because /usr/bin/uv has been
+# observed broken on this CachyOS box. Falls back to the script's uv shebang
+# if no venv exists.
 
 set -uo pipefail
 
@@ -40,6 +41,8 @@ Usage:
   duo [listen]               Interactive notifier: Approve/Deny on push
   duo approve  [--notify]    Auto-approve any pending push (one-shot)
   duo deny     [--notify]    Deny any pending push (one-shot)
+  duo passcode [--peek]      Print the next HOTP passcode (RFC 4226)
+               [--resync N]    for prompts that want a typed code
   duo status                 Show enrollment info
   duo enroll --qr FILE.png   Enroll device from a Duo activation QR
   duo raw <subcmd> ...       Run the underlying duo-headless CLI directly
@@ -59,7 +62,7 @@ USAGE
         shift
         exec "${PY[@]}" deny-once "$@"
         ;;
-    status|enroll)
+    passcode|status|enroll)
         exec "${PY[@]}" "$@"
         ;;
     raw)

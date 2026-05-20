@@ -4,10 +4,11 @@ This is a brief, practical reference for the Duo v2 push protocol as implemented
 
 ## Credits
 
-The protocol implementation is cribbed from two prior open-source projects:
+The protocol implementation is cribbed from three prior open-source projects:
 
 - **[falsidge/ruo](https://github.com/falsidge/ruo)** (MIT) — the original "headless Duo Mobile" reference. Most of the activation + signing logic in `duo-headless` is a port of ruo's approach to a single-file `uv`-runnable Python script.
 - **[revalo/duo-bypass](https://github.com/revalo/duo-bypass)** — additional protocol notes and attribute handling.
+- **[JesseNaser/DuoBreak](https://github.com/JesseNaser/DuoBreak)** (AGPL-3.0) — pointed the way to HOTP passcode support (we reimplemented inline against RFC 4226 to keep the stdlib-only dep tree). Also shows a more current iOS-flavored activation User-Agent if you ever want to refresh ours.
 
 If you find this repo useful, star theirs too. They did the protocol archaeology; we just packaged it.
 
@@ -63,11 +64,30 @@ For verified push there are two sub-flows we support, and one open question:
 
 The `api-XXXXXXXX.duosecurity.com` hostname maps to a specific Duo region (us-east, us-west, eu, etc.). You don't need to think about this — it's baked into the activation URL — but it's why every machine that re-enrolls might end up with a slightly different host string in `response.json`.
 
+## HOTP passcodes
+
+`response.json` from activation includes `hotp_secret` — a 32-byte ASCII string used as the HMAC-SHA1 key for [RFC 4226](https://datatracker.ietf.org/doc/html/rfc4226) HOTP. `duo passcode` exposes this:
+
+```python
+def _hotp(secret_bytes, counter, digits=6):
+    msg = struct.pack(">Q", counter)
+    h = hmac.new(secret_bytes, msg, hashlib.sha1).digest()
+    offset = h[-1] & 0x0f
+    code = ((h[offset]     & 0x7f) << 24
+            | (h[offset+1] & 0xff) << 16
+            | (h[offset+2] & 0xff) <<  8
+            | (h[offset+3] & 0xff))
+    return str(code % (10 ** digits)).zfill(digits)
+```
+
+(Validated against RFC 4226 Appendix D test vectors and cross-checked with `pyotp`. No runtime dep beyond the stdlib.)
+
+Counter is event-based, not time-based. We persist it locally at `~/.duo-headless/hotp_counter`; Duo's server tracks its own counter and accepts codes within roughly a 10-step lookahead window, so the two auto-resync as long as the local counter doesn't sprint ahead of the server. `--resync N` is the manual rewind.
+
 ## What's NOT supported
 
 - **WebAuthn / Security Key auth flows** — totally different protocol.
-- **HOTP fallback** — `response.json` contains `hotp_secret`, but the CLI doesn't currently expose generating offline codes from it. A 20-line patch away if someone wants it.
-- **Multiple accounts in one device** — the device is bound to one Duo account at enrollment time. Re-enroll if you switch.
+- **Multiple accounts in one device** — the device is bound to one Duo account at enrollment time. Re-enroll if you switch. (For multi-account, see [DuoBreak](https://github.com/JesseNaser/DuoBreak), which uses a password-encrypted vault.)
 
 ## Security caveats
 

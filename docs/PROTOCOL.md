@@ -26,7 +26,9 @@ where `XXXXXXXX` is your deployment's customer prefix (8 hex chars) and `CODE` i
 api-XXXXXXXX.duosecurity.com
 ```
 
-The activation request itself is `POST /push/v2/activation/{CODE}` with form params describing the "device" — Android version, model, language, etc. Duo doesn't seem to validate these; reasonable-looking defaults work. The response includes `akey` (account key), `pkey` (device public key id), `customer_name`, and the `host` we'll use for subsequent requests.
+The activation request itself is `POST /push/v2/activation/{CODE}` with form params describing the "device" — platform, version, model, language, etc. Duo doesn't validate these as a strict whitelist, but it *does* enforce a minimum `app_version` — Caltech's deployment switched on enforcement of "Duo Mobile 4.85.0 or higher" on 2026-02-02, and other institutions have followed. Activating with an `app_version` below the floor either fails outright or marks the device as immediately stale. Our defaults (`DUO_APP_VERSION`, `IOS_VERSION`, etc. at the top of `bin/duo-headless`) are pinned slightly ahead of the floor and need to be bumped whenever the floor moves — search for "DUO_APP_VERSION" to find the constants. The response includes `akey` (account key), `pkey` (device public key id), `customer_name`, and the `host` we'll use for subsequent requests.
+
+We send `User-Agent: DuoMobileApp/<version> (arm64; iOS <ver>); Client: Foundation` on **every** request — activation, transactions, and reply. Real Duo Mobile sends one consistently, so the absence of a UA is itself a fingerprint.
 
 Old-style QRs encoded `CODE-base64host` (no `https://`); the parser supports both forms.
 

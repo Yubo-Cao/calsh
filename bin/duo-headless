@@ -47,6 +47,48 @@ KEY = STATE / "key.pem"
 RESP = STATE / "response.json"
 HOTP_COUNTER = STATE / "hotp_counter"  # per-device, plain int, atomic rewrite
 
+# Device profile: a current-iOS-Duo-Mobile fingerprint. Above Duo's enforced
+# floor (4.85.0 as of Feb 2026; current release is 4.107.0). Refresh these
+# whenever the floor moves — server-side enforcement of "minimum supported
+# version" was the explicit Caltech IT message in Feb 2026. The old defaults
+# this file used to ship (Android 3.49, model="headless-cli") are now BELOW
+# the floor and will be rejected at activation time.
+DEFAULT_DEVICE_NAME = "iPad"
+DUO_APP_VERSION = "4.107.0"
+IOS_VERSION = "18.5"
+IOS_BUILD = "22F76"
+USER_AGENT = (
+    f"DuoMobileApp/{DUO_APP_VERSION} (arm64; iOS {IOS_VERSION}); "
+    "Client: Foundation"
+)
+
+
+def _activation_params(pubkey_pem, device_name=DEFAULT_DEVICE_NAME):
+    """Build the iOS-profile activation params. Customise device_name if you
+    want a more personal label in your Duo portal (e.g. "Yubo's iPad")."""
+    return {
+        "customer_protocol":     "1",
+        "pubkey":                pubkey_pem,
+        "pkpush":                "rsa-sha512",
+        "app_id":                "com.duosecurity.DuoMobile",
+        "app_version":           DUO_APP_VERSION,
+        "ble_status":            "allowed",
+        "build_version":         IOS_BUILD,
+        "device_name":           device_name,
+        "full_disk_encryption":  "true",
+        "jailbroken":            "false",
+        "language":              "en",
+        "manufacturer":          "Apple",
+        "model":                 "arm64",
+        "notification_status":   "not_determined",
+        "passcode_status":       "true",
+        "platform":              "iOS",
+        "region":                "US",
+        "security_patch_level":  "",
+        "touchid_status":        "true",
+        "version":               IOS_VERSION,
+    }
+
 
 def _hotp(secret_bytes, counter, digits=6):
     """RFC 4226 HOTP. secret_bytes is the raw HMAC key; counter is the
@@ -139,28 +181,12 @@ class Duo:
         self.code = c
         self.host = base64.b64decode(h).decode("ascii")
 
-    def activate(self):
-        params = {
-            "customer_protocol": "1",
-            "pubkey": self.key.publickey().export_key("PEM").decode("ascii"),
-            "pkpush": "rsa-sha512",
-            "jailbroken": "false",
-            "architecture": "arm64",
-            "region": "US",
-            "app_id": "com.duosecurity.duomobile",
-            "full_disk_encryption": "true",
-            "passcode_status": "true",
-            "platform": "Android",
-            "app_version": "3.49.0",
-            "app_build_number": "323001",
-            "version": "11",
-            "manufacturer": "unknown",
-            "language": "en",
-            "model": "headless-cli",
-            "security_patch_level": "2021-02-01",
-        }
+    def activate(self, device_name=DEFAULT_DEVICE_NAME):
+        pubkey_pem = self.key.publickey().export_key("PEM").decode("ascii")
+        params = _activation_params(pubkey_pem, device_name=device_name)
         url = f"https://{self.host}/push/v2/activation/{self.code}"
-        r = requests.post(url, params=params, timeout=15)
+        headers = {"User-Agent": USER_AGENT}
+        r = requests.post(url, params=params, headers=headers, timeout=15)
         r.raise_for_status()
         body = r.json()
         if body.get("stat") != "OK":
@@ -188,7 +214,8 @@ class Duo:
         when = email.utils.format_datetime(
             datetime.datetime.now(datetime.timezone.utc))
         headers = {"Authorization": self._sign("GET", path, when, params),
-                   "x-duo-date": when, "host": self.host}
+                   "x-duo-date": when, "host": self.host,
+                   "User-Agent": USER_AGENT}
         return requests.get(f"https://{self.host}{path}", params=params,
                             headers=headers, timeout=15).json()
 
@@ -208,7 +235,8 @@ class Duo:
         when = email.utils.format_datetime(
             datetime.datetime.now(datetime.timezone.utc))
         headers = {"Authorization": self._sign("POST", path, when, params),
-                   "x-duo-date": when, "host": self.host, "txId": urgid}
+                   "x-duo-date": when, "host": self.host, "txId": urgid,
+                   "User-Agent": USER_AGENT}
         return requests.post(f"https://{self.host}{path}", data=params,
                              headers=headers, timeout=15).json()
 
@@ -236,8 +264,9 @@ def cmd_enroll(args):
     d = Duo()
     d.gen_key()
     d.parse_code(code)
-    print(f"activating against {d.host} ...")
-    d.activate()
+    print(f"activating against {d.host} as {args.device_name!r} "
+          f"(Duo Mobile {DUO_APP_VERSION} / iOS {IOS_VERSION}) ...")
+    d.activate(device_name=args.device_name)
     print(f"OK  pkey={d.pkey}  customer={d.info.get('customer_name', '?')}")
     print(f"state -> {STATE}")
 
@@ -612,9 +641,24 @@ def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    e = sub.add_parser("enroll")
-    e.add_argument("code", nargs="?")
-    e.add_argument("--qr", metavar="PNG")
+    e = sub.add_parser(
+        "enroll",
+        help=f"Register this host as a Duo Mobile device. Activates with a "
+             f"current iOS profile (Duo Mobile {DUO_APP_VERSION} / iOS "
+             f"{IOS_VERSION}, above Duo's enforced 4.85.0 floor).")
+    e.add_argument("code", nargs="?",
+                   help="Activation code (legacy 'CODE-base64host' form or "
+                        "Universal Prompt URL). Use --qr instead for "
+                        "screenshots.")
+    e.add_argument("--qr", metavar="PNG",
+                   help="Path to a QR-code screenshot from the Duo "
+                        "device-management portal.")
+    e.add_argument("--device-name", default=DEFAULT_DEVICE_NAME,
+                   help=f"Human-readable device name (default: "
+                        f"{DEFAULT_DEVICE_NAME!r}). This is what appears in "
+                        f"your Duo portal and in any SSH/web prompt that "
+                        f"lists devices. Pick something innocuous (e.g. "
+                        f"'iPad', 'Yubo's iPad') to match the iOS profile.")
     e.set_defaults(func=cmd_enroll)
 
     ao = sub.add_parser("approve-once",

@@ -21,6 +21,10 @@ You're registering a new "Duo Mobile" device on your existing Duo account. The d
    duo enroll --qr ~/duo-qr.png
    ```
 
+   Optional: `--device-name "Yubo's iPad"` to customise the label that shows up in your Duo portal and in SSH/web prompts that list devices. Default is `iPad` (matches the iOS profile we send). Pick something innocuous — if your name says "Linux Headless" in big letters, you're advertising "this is a script" to anyone reviewing your account.
+
+   Under the hood, `duo enroll` registers as **Duo Mobile 4.107.0 on iOS 18.5** (above Duo's enforced 4.85.0 floor from Feb 2026). If you re-enroll a few months from now, check whether the constants at the top of `bin/duo-headless` need bumping.
+
    On success you'll see something like:
 
    ```

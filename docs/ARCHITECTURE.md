@@ -63,6 +63,32 @@ Duo has two verified-push variants:
 
 Both flows POST `answer=approve` with the code attached under several plausible parameter names (`txid_code`, `step_up_code`, `pin_data`, `verification_code`). Plain push ignores extras. See [docs/PROTOCOL.md](PROTOCOL.md) for the protocol-level details and known unknowns.
 
+## Device profile / spoofing posture
+
+We pose as a current iOS Duo Mobile install:
+
+| Field | Value |
+|---|---|
+| `platform` | `iOS` |
+| `version` | `18.5` |
+| `manufacturer` | `Apple` |
+| `model` | `arm64` |
+| `app_id` | `com.duosecurity.DuoMobile` |
+| `app_version` | `4.107.0` |
+| `build_version` | `22F76` |
+| `device_name` | `iPad` (customisable via `--device-name`) |
+| User-Agent | `DuoMobileApp/4.107.0 (arm64; iOS 18.5); Client: Foundation` |
+
+Constants live at the top of `bin/duo-headless` — `DUO_APP_VERSION`, `IOS_VERSION`, etc. The User-Agent is sent on **every** API call (activation, transactions GET, reply POST), not just enrollment.
+
+This matters for two reasons:
+
+1. **Version floor enforcement.** Duo started rejecting Duo Mobile versions below 4.85.0 on 2026-02-02. The older Android profile this repo originally shipped (`app_version: 3.49.0`, `model: headless-cli`, `manufacturer: unknown`) is below the floor *and* obviously synthetic — re-enrolling against modern Duo will fail or get the device immediately stale-flagged. Keep these constants ahead of the floor.
+
+2. **Fingerprint coherence.** Real Duo Mobile devices send a consistent platform + UA + model triplet, plus the standard UA. Earlier versions of this tool sent no UA at all, which is itself a fingerprint. Don't mix iOS profile fields with an Android model name or vice versa — Duo's anomaly detection (whatever it actually looks at) almost certainly notices incoherence.
+
+The repo deliberately does not randomize the profile per enrollment. Two installs producing identical fingerprints is fine — lots of real users do too. Randomizing would just be one more thing to keep correlated.
+
 ## State files
 
 ```

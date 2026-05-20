@@ -58,6 +58,13 @@ class Duo:
         os.chmod(KEY, 0o600)
 
     def load(self):
+        if not KEY.exists() or not RESP.exists():
+            sys.exit(
+                f"No enrollment state in {STATE}. Register a headless "
+                f"device first:\n"
+                f"  duo enroll --qr ~/duo-qr.png\n"
+                f"(See docs/ENROLLMENT.md for the QR-from-the-portal step.)"
+            )
         self.key = RSA.import_key(KEY.read_bytes())
         info = json.loads(RESP.read_text())
         if "response" in info:

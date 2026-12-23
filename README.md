@@ -72,7 +72,7 @@ $ duo passcode
 counter=12; Duo accepts a window of ~10 codes ahead, so a missed code auto-resyncs the next time you authenticate
 ```
 
-Counter is persisted in `~/.duo-headless/hotp_counter`. If it drifts ahead of the server (you generated codes without using them and then generated >10 more), `duo passcode --resync N` rewinds the local counter. `--peek` shows the next code without advancing. Updates are locked and atomic, so two terminals never hand out the same code.
+Counter is persisted in `~/.duo-headless/hotp_counter`. If it drifts ahead of the server (you generated codes without using them and then generated >10 more), `duo passcode --resync N` rewinds the local counter. `--peek` shows the next code without advancing. Updates are locked and atomic, so two terminals never hand out the same code. For the same secret on several *machines*, [`examples/shared-counter`](examples/shared-counter/README.md) has a small self-hosted counter server for HOTP and TOTP, if you are willing to wire it in yourself.
 
 **Approve only the login you expect:**
 
@@ -138,6 +138,7 @@ calsh/
 │   │   ├── ssh-alert.sh     — heavier alt with desktop-alert fallback
 │   │   ├── ssh_config.sample
 │   │   └── README.md
+│   ├── shared-counter/      — optional: share HOTP/TOTP numbers across machines
 │   └── systemd/             — "we deliberately don't ship a daemon"
 │       └── README.md
 ├── tests/                   — end-to-end tests against a fake Duo server
@@ -158,7 +159,7 @@ If you like this repo, star theirs too. They did the protocol archaeology.
 
 ## Contributing
 
-Run the tests with `uv run --no-project --with pytest --with pycryptodome --with requests pytest`. They need `openssl` and `curl`, and never contact Duo.
+Run the tests with `uv run --no-project --with pytest --with pycryptodome --with requests pytest`. They need `openssl` and `curl` (and `oathtool` for the TOTP test), and never contact Duo.
 
 Issues and PRs welcome, especially:
 

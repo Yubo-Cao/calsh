@@ -86,7 +86,7 @@ def _hotp(secret_bytes, counter, digits=6):
 
 Counter is event-based, not time-based. We persist it locally at `~/.duo-headless/hotp_counter`; Duo's server tracks its own counter and accepts codes within roughly a 10-step lookahead window, so the two auto-resync as long as the local counter doesn't sprint ahead of the server. `--resync N` is the manual rewind.
 
-A value is recorded before its code is printed, under a file lock. A crash can skip a value, which the lookahead window absorbs, but never repeats one.
+A value is recorded before its code is printed, under a file lock. A crash can skip a value, which the lookahead window absorbs, but never repeats one. That holds on one machine; for several, see [`examples/shared-counter`](../examples/shared-counter/README.md).
 
 ## What's NOT supported
 

@@ -63,7 +63,7 @@ The private key is generated fresh on each enroll. There's no recovery path othe
 
 You can run `duo-headless` on more than one machine, but each enrollment is a separate Duo device. Don't try to copy `~/.duo-headless/` between machines — the private key is per-device and the pkey is what Duo uses to identify the device.
 
-If you want a single canonical "Linux headless" device shared across machines, copy `key.pem` and `response.json` together (they're paired). Be aware that two machines polling the same device simultaneously will race for each pending push, which is harmless but noisy.
+If you want a single canonical "Linux headless" device shared across machines, copy `key.pem` and `response.json` together (they're paired). Be aware that two machines polling the same device simultaneously will race for each pending push, which is harmless but noisy. `duo passcode` does need care: the machines must not use the same counter value. See [`examples/shared-counter`](../examples/shared-counter/README.md).
 
 ## Old activation-URL form
 

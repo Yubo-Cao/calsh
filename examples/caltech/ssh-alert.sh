@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# ssh-alert.sh — run `ssh caltech` (or any host), preselecting the headless
-# Android Duo device when Caltech shows the interactive menu. By default the
+# ssh-alert.sh — run `ssh caltech` (or any host), answering the Duo menu with the
+# headless device (see bin/duo-askpass). By default the
 # desktop alert is prompt-aware: it fires only if a Duo/passcode prompt is
 # actually seen, OpenSSH has not reported a completed login, and the prompt
 # remains unresolved long enough. This avoids spurious notifications for normal
@@ -16,14 +16,16 @@
 #                      duo: alert only after seeing a Duo prompt
 #                      timeout: old duration-only behavior
 #                      off: never alert
-#   SSH_DUO_OPTION   — Duo menu option to preseed (default 2 = Android)
-#   SSH_DUO_APPROVE  — set to 0 to skip auto-spawning duo-headless watch when a
-#                      Duo prompt is detected with option 2 (default 1)
+#   SSH_DUO_OPTION   — force a Duo menu number (default: the push entry without
+#                      a phone number)
+#   SSH_DUO_APPROVE  — set to 0 to skip starting duo-approve at the Duo prompt
+#                      (default 1)
 #   SSH_ALERT_CMD    — extra command to run when alerting (default: "")
 #   SSH_ALERT_NOTIFY — set to 0 to skip notify-send/audio (default 1)
 #   SSH_ALERT_COOLDOWN — minimum seconds between desktop alerts (default 300)
-#   SSH_ALERT_DETACH_TTY — detach ssh from local TTY for preseed experiments (default 0)
-#   SSH_ALERT_ASKPASS — set to 0 to disable non-TTY askpass preselection (default 1)
+#   SSH_ALERT_DETACH_TTY — detach ssh from the local TTY (default 0)
+#
+# The remote command gets an empty stdin. For interactive shells use calsh.
 #
 # Exit code: passthrough from ssh.
 
@@ -31,13 +33,18 @@ set -uo pipefail
 
 ALERT_AFTER=${SSH_ALERT_AFTER:-45}
 ALERT_MODE=${SSH_ALERT_MODE:-duo}
-DUO_OPTION=${SSH_DUO_OPTION:-2}
 DETACH_TTY=${SSH_ALERT_DETACH_TTY:-0}
-USE_ASKPASS=${SSH_ALERT_ASKPASS:-1}
 ALERT_COOLDOWN=${SSH_ALERT_COOLDOWN:-300}
 prompt_log=$(mktemp -t caltech-ssh-alert.XXXXXX)
 debug_log=$(mktemp -t caltech-ssh-debug.XXXXXX)
-askpass=""
+marker=$(mktemp -u -t caltech-ssh-duo.XXXXXX)
+here=$(dirname "$(readlink -f "$0")")
+askpass="$here/../../bin/duo-askpass"
+[[ -x "$askpass" ]] || askpass=$(command -v duo-askpass)
+if [[ -z "$askpass" ]]; then
+    echo "ssh-alert.sh: duo-askpass not found; run install.sh from the calsh repo" >&2
+    exit 2
+fi
 alert_stamp="${XDG_RUNTIME_DIR:-/tmp}/caltech-ssh-alert-${UID}.stamp"
 
 _alert() {
@@ -64,34 +71,21 @@ _alert() {
     [[ -n "${SSH_ALERT_CMD:-}" ]] && eval "$SSH_ALERT_CMD" || true
 }
 
-# Seed stdin with "2\n" so a stalled Duo prompt picks the headless Android
-# device (option 2 in the Caltech menu). When this watcher first sees a Duo
-# prompt below, it spawns a single bounded `duo-headless watch` to approve
-# that one pending push, then exits — no always-on daemon. Option 1 still
-# routes to the user's iOS phone (manual tap). If Duo is cached, the remote
-# shell ignores the stray "2".
-ssh_cmd=(ssh -vv -E "$debug_log")
-if [[ "$USE_ASKPASS" = "1" ]]; then
-    askpass=$(mktemp -t caltech-ssh-askpass.XXXXXX)
-    cat > "$askpass" <<'EOF'
-#!/usr/bin/env sh
-printf '%s\n' "${SSH_DUO_OPTION:-2}"
-EOF
-    chmod 700 "$askpass"
-    ssh_cmd=(
-        env
-        "DISPLAY=${DISPLAY:-:0}"
-        "SSH_ASKPASS=$askpass"
-        "SSH_ASKPASS_REQUIRE=force"
-        "SSH_DUO_OPTION=$DUO_OPTION"
-        "${ssh_cmd[@]}"
-    )
-fi
+# duo-askpass answers the menu, starts one bounded duo-approve, and touches
+# $marker so the watcher below knows a Duo prompt really appeared.
+ssh_cmd=(
+    env
+    "DISPLAY=${DISPLAY:-:0}"
+    "SSH_ASKPASS=$askpass"
+    "SSH_ASKPASS_REQUIRE=force"
+    "SSH_DUO_MARKER=$marker"
+    "SSH_DUO_TIMEOUT=$ALERT_AFTER"
+    ssh -vv -E "$debug_log"
+)
 if [[ "$DETACH_TTY" = "1" ]] && command -v setsid >/dev/null 2>&1; then
-    setsid -w "${ssh_cmd[@]}" "$@" <<< "$DUO_OPTION" 2> >(tee "$prompt_log" >&2) &
-else
-    "${ssh_cmd[@]}" "$@" <<< "$DUO_OPTION" 2> >(tee "$prompt_log" >&2) &
+    ssh_cmd=(setsid -w "${ssh_cmd[@]}")
 fi
+"${ssh_cmd[@]}" "$@" </dev/null 2> >(tee "$prompt_log" >&2) &
 ssh_pid=$!
 
 (
@@ -107,37 +101,21 @@ ssh_pid=$!
             ;;
         duo)
             duo_seen_at=0
-            approver_spawned=0
             while kill -0 "$ssh_pid" 2>/dev/null; do
                 if grep -Eiq \
                     'Authenticated to |Entering interactive session|mux_client_request_session: master session id' \
                     "$debug_log"; then
                     exit 0
                 fi
-                if [[ "$duo_seen_at" -eq 0 ]] && grep -Eiq \
+                if [[ "$duo_seen_at" -eq 0 ]] && { [[ -e "$marker" ]] || grep -Eiq \
                     'Duo two-factor login|Enter a passcode|Passcode or option' \
-                    "$prompt_log"; then
+                    "$prompt_log"; }; then
                     duo_seen_at=$(date +%s)
-                    # On first prompt detection, spawn a single bounded watcher
-                    # to approve this one push. This replaces the old always-on
-                    # duo-headless.service daemon — polling is now strictly
-                    # gated on a real prompt window, not 24/7. Option 1 (phone)
-                    # gets no auto-approver; user taps manually.
-                    if [[ "$approver_spawned" -eq 0 \
-                          && "${SSH_DUO_APPROVE:-1}" != "0" \
-                          && "$DUO_OPTION" = "2" \
-                          && -x "$HOME/.local/bin/duo-approve" \
-                          && -r "$HOME/.duo-headless/response.json" ]]; then
-                        SSH_DUO_QUIET=1 "$HOME/.local/bin/duo-approve" \
-                            "$ALERT_AFTER" 2 \
-                            >>"$debug_log" 2>&1 &
-                        approver_spawned=1
-                    fi
                 fi
                 if [[ "$duo_seen_at" -ne 0 ]]; then
                     now=$(date +%s)
                     if (( now - duo_seen_at >= ALERT_AFTER )); then
-                        _alert "Caltech HPC Duo prompt unresolved >${ALERT_AFTER}s; Android push may need attention"
+                        _alert "Caltech HPC Duo prompt unresolved >${ALERT_AFTER}s; the push may need attention"
                         exit 0
                     fi
                 fi
@@ -150,7 +128,7 @@ ssh_pid=$!
     esac
 ) &
 watcher_pid=$!
-trap 'kill $watcher_pid 2>/dev/null || true; rm -f "$prompt_log" "$debug_log" "$askpass"' EXIT
+trap 'kill $watcher_pid 2>/dev/null || true; rm -f "$prompt_log" "$debug_log" "$marker"' EXIT
 
 wait "$ssh_pid"
 rc=$?

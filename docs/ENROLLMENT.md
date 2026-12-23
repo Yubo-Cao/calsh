@@ -52,7 +52,7 @@ You're registering a new "Duo Mobile" device on your existing Duo account. The d
 If you lose `~/.duo-headless/key.pem` or `response.json`, or you removed the device from the portal, the existing state is dead and you need to re-enroll from scratch:
 
 ```
-rm -rf ~/.duo-headless/key.pem ~/.duo-headless/response.json
+rm -f ~/.duo-headless/{key.pem,response.json,hotp_counter}
 # (Optional: rm -rf ~/.duo-headless/.venv if you want a clean install too)
 # Then go through steps 1-6 again.
 ```

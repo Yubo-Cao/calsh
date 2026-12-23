@@ -11,7 +11,8 @@ desktop notifications (libnotify / notify-send) and interactive Approve/Deny
 buttons. Supports verified-push challenges (the 3-digit code Duo shows on the
 device for the user to match against the originating site).
 
-State stored under ~/.duo-headless/{key.pem, response.json}.
+State stored under ~/.duo-headless/{key.pem, response.json, hotp_counter}, or
+in $DUO_HEADLESS_STATE if set.
 Protocol cribbed from falsidge/ruo (MIT) and revalo/duo-bypass.
 
 Linux only: assumes notify-send, paplay, and an XDG desktop session if you
@@ -33,16 +34,18 @@ Subcommands:
                                     of (or in addition to) a push.
   status                            Print device info from saved state.
 """
-import argparse, base64, datetime, email.utils, hashlib, hmac, json
-import os, pathlib, shutil, struct, subprocess, sys, time, urllib.parse
+import argparse, base64, contextlib, datetime, email.utils, fcntl, hashlib, hmac
+import json, os, pathlib, shutil, stat, struct, subprocess, sys, tempfile, time
+import urllib.parse
 
 import requests
 from Crypto.Hash import SHA512
 from Crypto.PublicKey import RSA
 from Crypto.Signature import pkcs1_15
 
-STATE = pathlib.Path.home() / ".duo-headless"
-STATE.mkdir(exist_ok=True, mode=0o700)
+STATE = pathlib.Path(os.environ.get("DUO_HEADLESS_STATE")
+                     or pathlib.Path.home() / ".duo-headless").expanduser()
+STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
 KEY = STATE / "key.pem"
 RESP = STATE / "response.json"
 HOTP_COUNTER = STATE / "hotp_counter"  # per-device, plain int, atomic rewrite
@@ -103,21 +106,64 @@ def _hotp(secret_bytes, counter, digits=6):
     return str(code % (10 ** digits)).zfill(digits)
 
 
+def _check_private(path):
+    """Refuse state that another user could have read, replaced or redirected."""
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        sys.exit(f"unsafe state file: {path} must be a regular file you own")
+    if info.st_mode & 0o077:
+        sys.exit(f"unsafe state file: {path} is accessible to other users; "
+                 f"run: chmod 600 {path}")
+
+
+def _write_private(path, data):
+    """Atomically replace path with a mode-0600 file (mkstemp creates 0600)."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def _hotp_lock():
+    """Serialize counter updates: two processes must never spend one value."""
+    fd = os.open(STATE / "hotp_counter.lock",
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _read_hotp_counter():
     if not HOTP_COUNTER.exists():
         return 0
-    try:
-        return int(HOTP_COUNTER.read_text().strip() or "0")
-    except ValueError:
-        return 0
+    _check_private(HOTP_COUNTER)
+    raw = HOTP_COUNTER.read_text().strip()
+    # Restarting at 0 would hand out codes Duo has already seen, so a damaged
+    # counter is an error rather than a default.
+    if not (raw.isascii() and raw.isdigit()):
+        sys.exit(f"invalid HOTP counter in {HOTP_COUNTER}: {raw!r}; set it with "
+                 f"`duo passcode --resync N` (N = last counter you used)")
+    return int(raw)
 
 
 def _write_hotp_counter(n):
-    HOTP_COUNTER.write_text(str(int(n)))
-    try:
-        HOTP_COUNTER.chmod(0o600)
-    except OSError:
-        pass
+    _write_private(HOTP_COUNTER, f"{int(n)}\n".encode("ascii"))
+
+
+def _describe_error(exc):
+    """An HTTP error's own text includes the URL, and with it the account key."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return type(exc).__name__ + (f" (HTTP {status})" if status else "")
 
 
 class Duo:
@@ -130,9 +176,8 @@ class Duo:
         self.info = {}
 
     def gen_key(self):
+        # In memory only: a rejected activation must not leave a key behind.
         self.key = RSA.generate(2048)
-        KEY.write_bytes(self.key.export_key("PEM"))
-        os.chmod(KEY, 0o600)
 
     def load(self):
         if not KEY.exists() or not RESP.exists():
@@ -142,6 +187,8 @@ class Duo:
                 f"  duo enroll --qr ~/duo-qr.png\n"
                 f"(See docs/ENROLLMENT.md for the QR-from-the-portal step.)"
             )
+        _check_private(KEY)
+        _check_private(RESP)
         self.key = RSA.import_key(KEY.read_bytes())
         info = json.loads(RESP.read_text())
         if "response" in info:
@@ -155,8 +202,8 @@ class Duo:
 
     def save(self):
         self.info["host"] = self.host
-        RESP.write_text(json.dumps(self.info, indent=2))
-        os.chmod(RESP, 0o600)
+        _write_private(KEY, self.key.export_key("PEM") + b"\n")
+        _write_private(RESP, json.dumps(self.info, indent=2).encode() + b"\n")
 
     def parse_code(self, raw):
         # New Universal Prompt form: https://m-XXXXXXXX.duosecurity.com/activate/CODE
@@ -216,8 +263,10 @@ class Duo:
         headers = {"Authorization": self._sign("GET", path, when, params),
                    "x-duo-date": when, "host": self.host,
                    "User-Agent": USER_AGENT}
-        return requests.get(f"https://{self.host}{path}", params=params,
-                            headers=headers, timeout=15).json()
+        r = requests.get(f"https://{self.host}{path}", params=params,
+                         headers=headers, timeout=15)
+        r.raise_for_status()
+        return r.json()
 
     def reply(self, urgid, answer, code=None):
         """POST the user's response. If ``code`` is supplied (verified push),
@@ -237,13 +286,15 @@ class Duo:
         headers = {"Authorization": self._sign("POST", path, when, params),
                    "x-duo-date": when, "host": self.host, "txId": urgid,
                    "User-Agent": USER_AGENT}
-        return requests.post(f"https://{self.host}{path}", data=params,
-                             headers=headers, timeout=15).json()
+        r = requests.post(f"https://{self.host}{path}", data=params,
+                          headers=headers, timeout=15)
+        r.raise_for_status()
+        return r.json()
 
 
 def decode_qr(path):
     if not shutil.which("zbarimg"):
-        sys.exit("zbarimg not found; pacman -S zbar")
+        sys.exit("zbarimg not found; install zbar (Arch) or zbar-tools (Debian)")
     out = subprocess.run(["zbarimg", "--quiet", "--raw", path],
                          capture_output=True, text=True)
     if out.returncode != 0 or not out.stdout.strip():
@@ -439,7 +490,8 @@ def _format_body(app, host, code, when):
 
 def _drain(d, label="", *, notify=False, interactive=False,
            default_answer="approve", skip_urgids=None,
-           code=None, prompt_code=False):
+           code=None, prompt_code=False,
+           expect_app=None, expect_host=None, limit=None):
     """Drain pending transactions.
 
     notify=True       — emit a passive desktop notification per tx.
@@ -453,15 +505,30 @@ def _drain(d, label="", *, notify=False, interactive=False,
                         displays the code (and the user is expected to type
                         it into the device), spawn a graphical dialog
                         (kdialog/zenity, with stdin fallback) on Approve.
+    expect_app/_host  — leave a tx pending unless its application/host contains
+                        this text (case-insensitive).
+    limit             — stop after answering this many.
     """
     r = d.transactions()
     txs = r.get("response", {}).get("transactions", [])
     handled = 0
     for tx in txs:
-        urgid = tx["urgid"]
+        if limit is not None and handled >= limit:
+            break
+        urgid = tx.get("urgid") or tx.get("id")
+        if not urgid:
+            continue
         if skip_urgids is not None and urgid in skip_urgids:
             continue
         app, host, detected_code, when, _attrs = _summarize(tx)
+        if ((expect_app and expect_app.casefold() not in str(app).casefold())
+                or (expect_host
+                    and expect_host.casefold() not in str(host).casefold())):
+            if skip_urgids is not None:
+                skip_urgids.add(urgid)
+            print(f"{label}IGNORED {urgid}  app={app} host={host} "
+                  f"(not the expected login)", file=sys.stderr)
+            continue
 
         if interactive:
             _play_alert()
@@ -518,9 +585,11 @@ def _drain(d, label="", *, notify=False, interactive=False,
                            code=response_code if answer == "approve" else None)
             ok = resp.get("stat") == "OK"
         except Exception as e:
-            print(f"{label}{answer.upper()} FAILED {urgid}: {e!r}",
+            print(f"{label}{answer.upper()} FAILED {urgid}: {_describe_error(e)}",
                   file=sys.stderr)
             continue
+        if not ok and skip_urgids is not None:
+            skip_urgids.add(urgid)  # stale or refused: don't retry every poll
         marker = answer.upper() if ok else f"{answer.upper()}_ERR"
         extras = ""
         if response_code:
@@ -528,7 +597,7 @@ def _drain(d, label="", *, notify=False, interactive=False,
         elif detected_code:
             extras += f" detected_code={detected_code}"
         print(f"{label}{marker} {urgid}  app={app} host={host}{extras}")
-        handled += 1
+        handled += ok
     return handled
 
 
@@ -537,14 +606,14 @@ def cmd_approve_once(args):
     n = _drain(d, notify=args.notify, default_answer="approve",
                code=getattr(args, "code", None))
     if n == 0:
-        print("no pending tx")
+        print("no push approved")
 
 
 def cmd_deny_once(args):
     d = Duo(); d.load()
     n = _drain(d, notify=args.notify, default_answer="deny")
     if n == 0:
-        print("no pending tx")
+        print("no push denied")
 
 
 def cmd_watch(args):
@@ -562,11 +631,16 @@ def cmd_watch(args):
                              default_answer="approve",
                              skip_urgids=skip,
                              code=getattr(args, "code", None),
-                             prompt_code=getattr(args, "prompt_code", False))
+                             prompt_code=getattr(args, "prompt_code", False),
+                             expect_app=getattr(args, "expect_app", None),
+                             expect_host=getattr(args, "expect_host", None),
+                             # One login, one approval: anything else pending
+                             # was not started by whoever launched this watch.
+                             limit=None if args.interactive else 1)
             if handled:
                 return
         except requests.RequestException as e:
-            print(f"poll err: {e}", file=sys.stderr)
+            print(f"poll err: {_describe_error(e)}", file=sys.stderr)
         time.sleep(args.interval)
     print("timed out, no push received")
 
@@ -592,7 +666,7 @@ def cmd_daemon(args):
             _drain(d, label=f"[{time.strftime('%H:%M:%S')}] ",
                    notify=args.notify, default_answer="approve")
         except requests.RequestException as e:
-            print(f"err: {e}", file=sys.stderr)
+            print(f"err: {_describe_error(e)}", file=sys.stderr)
         time.sleep(args.interval)
 
 
@@ -617,15 +691,19 @@ def cmd_passcode(args):
                  "to get one (some very old enrollments lack it).")
     secret_bytes = secret.encode("ascii")
 
-    if args.resync is not None:
-        _write_hotp_counter(args.resync)
-        print(f"counter set to {args.resync}", file=sys.stderr)
+    if args.resync is not None and args.resync < 0:
+        sys.exit("--resync needs a counter of 0 or more")
 
-    counter = _read_hotp_counter() + 1
-    code = _hotp(secret_bytes, counter)
-
-    if not args.peek:
-        _write_hotp_counter(counter)
+    with _hotp_lock():
+        if args.resync is not None:
+            _write_hotp_counter(args.resync)
+            print(f"counter set to {args.resync}", file=sys.stderr)
+        counter = _read_hotp_counter() + 1
+        code = _hotp(secret_bytes, counter)
+        # Recorded before the code is shown, so a crash can skip a value but
+        # never repeat one.
+        if not args.peek:
+            _write_hotp_counter(counter)
 
     # Code on stdout (pipeable), metadata on stderr.
     print(code)
@@ -709,6 +787,11 @@ def main():
                    help="In interactive mode, after Approve, prompt for the "
                         "verification code via kdialog/zenity/stdin. Use this "
                         "for type-the-code-into-the-app verified push.")
+    w.add_argument("--expect-app", metavar="TEXT",
+                   help="Only answer a push whose application contains TEXT; "
+                        "leave any other push pending.")
+    w.add_argument("--expect-host", metavar="TEXT",
+                   help="Only answer a push whose host contains TEXT.")
     w.set_defaults(func=cmd_watch)
 
     ls = sub.add_parser(
@@ -732,7 +815,10 @@ def main():
     dm.set_defaults(func=cmd_daemon)
 
     args = p.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except requests.RequestException as e:
+        sys.exit(f"Duo request failed: {_describe_error(e)}")
 
 
 if __name__ == "__main__":

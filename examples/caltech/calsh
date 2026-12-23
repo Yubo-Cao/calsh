@@ -13,29 +13,28 @@
 #      push. This is the steady state when ControlMaster+ControlPersist are
 #      set up correctly: ONE push per ControlPersist window (e.g. one per
 #      day with `ControlPersist 24h`), zero on every subsequent calsh.
-#   1. Slow path — no live master, so we spawn one bounded `duo-approve` in
-#      the background (polls Duo only until the first pending push is
-#      approved or 60 s elapse, then exits — no always-on daemon).
-#   2. Runs `ssh caltech "$@"` with SSH_ASKPASS set to a temp helper that
-#      returns "2" (the headless Android device). SSH_ASKPASS_REQUIRE=force
-#      makes OpenSSH route the Duo "Passcode or option" menu through the
-#      helper without ever touching stdin — so your TTY stays attached for
-#      the interactive shell after auth.
+#   1. Slow path — no live master, so we run `ssh caltech "$@"` with
+#      SSH_ASKPASS set to bin/duo-askpass. SSH_ASKPASS_REQUIRE=force makes
+#      OpenSSH route the Duo "Passcode or option" menu through it without
+#      touching stdin, so your TTY stays attached for the interactive shell.
+#   2. duo-askpass picks the push entry that has no phone number (the headless
+#      device, wherever it sits in the menu) and only then starts one bounded
+#      `duo-approve`, which approves a single push or gives up after 60 s.
+#      If there is no such entry it answers nothing: your phone never rings.
 #   We also `mkdir -p` the ControlPath directory if it doesn't exist —
 #   without it OpenSSH silently falls back to non-multiplexed mode and you
 #   get a fresh Duo push on every connection (which is how accounts get
 #   flagged).
 #
 # Env knobs:
-#   SSH_DUO_OPTION   (default 2)  — Duo menu option; set to 1 to force phone tap.
+#   SSH_DUO_OPTION   — force a Duo menu number; 1 is usually your real phone.
 #   SSH_DUO_APPROVE  (default 1)  — set to 0 to skip the background approver
 #                                    (e.g. when debugging or testing fallbacks).
+#   SSH_DUO_TIMEOUT  (default 60) — seconds to wait for the push.
 #
 # Exit code: passthrough from ssh.
 
 set -uo pipefail
-
-duo_option="${SSH_DUO_OPTION:-2}"
 
 # Make sure the ControlMaster socket dir exists; missing dir causes OpenSSH
 # to silently fall back to non-multiplexed mode (every connection re-triggers
@@ -55,31 +54,17 @@ if ssh -O check caltech 2>/dev/null; then
     exec ssh caltech "$@"
 fi
 
-# Slow path: cold connection. We're going to trigger a Duo push.
-
-# 1) Background single-shot approver. Detached so it survives even if the SSH
-#    finishes (or fails) before the push lands. Approves the first incoming
-#    push and exits; if nothing comes within 60 s it exits cleanly.
-if [[ "${SSH_DUO_APPROVE:-1}" != "0" \
-      && "$duo_option" = "2" \
-      && -x "$HOME/.local/bin/duo-approve" \
-      && -r "$HOME/.duo-headless/response.json" ]]; then
-    ( SSH_DUO_QUIET=1 "$HOME/.local/bin/duo-approve" 60 2 \
-          >/dev/null 2>&1 & ) </dev/null
+# Slow path: cold connection, which will show a Duo prompt. Prefer the helper
+# next to this script in the repo, so a `git pull` needs no reinstall.
+here=$(dirname "$(readlink -f "$0")")
+askpass="$here/../../bin/duo-askpass"
+[[ -x "$askpass" ]] || askpass=$(command -v duo-askpass)
+if [[ -z "$askpass" ]]; then
+    echo "calsh: duo-askpass not found; run install.sh from the calsh repo" >&2
+    exit 2
 fi
 
-# 2) Askpass helper that answers the Duo menu without consuming stdin.
-askpass=$(mktemp -t calsh-askpass.XXXXXX)
-trap 'rm -f "$askpass"' EXIT
-cat > "$askpass" <<EOF
-#!/usr/bin/env sh
-printf '%s\n' "$duo_option"
-EOF
-chmod 700 "$askpass"
-
-# 3) Hand off to ssh. TTY stays attached for the interactive case; askpass
-#    handles the Duo prompt; duo-approve in the background settles the push.
-env \
+exec env \
     DISPLAY="${DISPLAY:-:0}" \
     SSH_ASKPASS="$askpass" \
     SSH_ASKPASS_REQUIRE=force \

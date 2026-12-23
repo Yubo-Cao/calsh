@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""duo-askpass: answer OpenSSH's Duo menu with your headless device, never a phone.
+
+A Duo login prompt lists every enrolled device, and the order changes whenever a
+device is added or removed:
+
+    1. Duo Push to XXX-XXX-1234
+    2. Phone call to XXX-XXX-1234
+    3. Duo Push to iOS
+
+Entries tied to a phone number push, call or text a real phone. The headless
+device is the push entry without one, so it is chosen by that, not by position.
+If there is no such entry, nothing is answered and ssh reports a failed login.
+
+ssh runs this through SSH_ASKPASS (with SSH_ASKPASS_REQUIRE=force), passing the
+prompt as the only argument. Once an entry is chosen, a single bounded
+`duo-approve` is started, so Duo is polled only after a real prompt.
+
+Environment:
+  SSH_DUO_OPTION   force this menu number instead of picking one
+  SSH_DUO_APPROVE  0 = answer the menu but do not start duo-approve
+  SSH_DUO_TIMEOUT  seconds duo-approve waits for the push (default 60)
+  SSH_DUO_MARKER   touch this file when a Duo prompt is answered
+
+Standard library only, so it runs on the system python3.
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+_ENTRY = re.compile(r"^\s*(\d+)\.\s+(.+?)\s*$", re.MULTILINE)
+# Duo masks all but the last digits: XXX-XXX-1234, +1 XXX-XXX-1234, ***-1234.
+_PHONE_NUMBER = re.compile(r"\+\d|[\dXx*•]{2,}[-. )][\dXx*•]{2,}|\d{4,}")
+
+
+def is_duo_prompt(prompt):
+    return bool(re.search(r"passcode|option|device", prompt, re.IGNORECASE))
+
+
+def menu(prompt):
+    """[(number, label), ...] for each line of the Duo menu."""
+    return _ENTRY.findall(prompt)
+
+
+def select_option(prompt, forced=None):
+    """Return (number, is_headless); number is None if nothing is safe to pick."""
+    entries = menu(prompt)
+    if forced:
+        label = dict(entries).get(forced, "")
+        return forced, not _PHONE_NUMBER.search(label)
+    for number, label in entries:
+        if "push" in label.casefold() and not _PHONE_NUMBER.search(label):
+            return number, True
+    return None, False
+
+
+def start_approver():
+    sibling = pathlib.Path(__file__).resolve().with_name("duo-approve")
+    program = str(sibling) if sibling.exists() else shutil.which("duo-approve")
+    if not program:
+        print("duo-askpass: duo-approve not found; approve the push yourself",
+              file=sys.stderr)
+        return
+    # Detached, with stdout closed: ssh reads our stdout until EOF.
+    # stderr stays open so "not enrolled" and HTTP errors reach the terminal.
+    subprocess.Popen(
+        [program, os.environ.get("SSH_DUO_TIMEOUT", "60"), "2"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        start_new_session=True)
+
+
+def main():
+    prompt = sys.argv[1] if len(sys.argv) == 2 else ""
+    if not is_duo_prompt(prompt):
+        # Host-key confirmations and key passphrases also arrive here.
+        print(f"duo-askpass: not a Duo prompt, refusing to answer: {prompt.strip()!r}",
+              file=sys.stderr)
+        return 1
+    option, headless = select_option(prompt, os.environ.get("SSH_DUO_OPTION"))
+    if option is None:
+        print("duo-askpass: no Duo Push entry without a phone number. Is the "
+              "headless device enrolled? SSH_DUO_OPTION=N forces an entry.",
+              file=sys.stderr)
+        return 1
+    marker = os.environ.get("SSH_DUO_MARKER")
+    if marker:
+        pathlib.Path(marker).touch()
+    if headless and os.environ.get("SSH_DUO_APPROVE", "1") != "0":
+        start_approver()
+    print(option)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

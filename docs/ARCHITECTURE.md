@@ -3,35 +3,14 @@
 ## The pieces
 
 ```
-+-----------------+
-|     calsh       |   Caltech-specific SSH wrapper. Backgrounds duo-approve,
-| (bash, ~80 LOC) |   then runs ssh with SSH_ASKPASS routing the Duo menu.
-+--------+--------+
-         |
-         | invokes (also called directly by users)
-         v
-+-----------------+
-|   duo-approve   |   Bounded single-shot Duo push approver. Calls duo-headless
-| (bash, ~50 LOC) |   watch with a finite timeout; exits on first approval.
-+--------+--------+
-         |
-         | invokes (also called directly by users)
-         v
-+-----------------+
-|       duo       |   Generalist Linux desktop wrapper. Subcommands:
-| (bash, ~70 LOC) |   listen, approve, deny, status, enroll.
-+--------+--------+
-         |
-         | invokes (also callable directly)
-         v
-+-----------------+
-|  duo-headless   |   Python CLI implementing the Duo v2 push protocol:
-| (python, ~400)  |   enroll, status, watch, listen, approve-once, deny-once.
-+-----------------+
-         |
-         | RSA-2048 + SHA512 signed requests
-         v
-   api-XXXXXXXX.duosecurity.com
+calsh          bash     Caltech SSH wrapper. Runs ssh with SSH_ASKPASS=duo-askpass.
+  └─ duo-askpass   python   Picks the headless device in the Duo menu, then starts:
+       └─ duo-approve   bash     Approves one push, or gives up at a timeout.
+            └─ duo-headless   python   The Duo v2 push protocol.
+                 └─ api-XXXXXXXX.duosecurity.com   (RSA-2048 + SHA512 signed requests)
+
+duo            bash     Desktop wrapper: listen, approve, deny, passcode, status, enroll.
+  └─ duo-headless
 ```
 
 ## On-demand, not always-on
@@ -40,18 +19,27 @@ The single biggest design decision: this project does not run a daemon. The reas
 
 Instead, every entry point in the diagram above is **explicitly invoked** by something — a user typing `calsh`, an SSH wrapper detecting a Duo prompt, or a person running `duo listen` in a terminal because they're about to log in somewhere. The poller is bounded by a timeout (typically 60–300 s) and exits on first handled push. Volume against Duo's transaction endpoint is then proportional to actual login activity, which is what Duo's infrastructure expects from a real device.
 
-## Why three layers of bash + one Python CLI?
+## Why bash wrappers around a Python CLI?
 
 - **`duo-headless` is Python** because the v2 push protocol involves RSA-2048 + SHA512 signing, base64-encoded headers, and HTTP — all of which are nightmarish in pure shell.
-- **`duo-approve` is bash** so it can be invoked from background subshells, askpass helpers, and other shell glue without paying a Python startup cost on every SSH.
+- **`duo-approve` is bash** so it can be invoked from askpass helpers and other shell glue.
+- **`duo-askpass` is Python, standard library only**, because it parses the Duo menu. It runs on the system `python3`, without the venv.
 - **`duo` is bash** so the user-facing top-level command stays light and uniform with the rest of the tooling. It dispatches to `duo-headless` subcommands behind the scenes.
-- **`calsh` is bash** because it needs to muck with `SSH_ASKPASS`, file descriptors, and `trap` cleanup — territory bash handles fluently.
+- **`calsh` is bash** because all it does is check for a live ControlMaster and `exec ssh` with the right environment.
 
 ## TTY-safe interactive auth
 
 A common gotcha when scripting around OpenSSH 2FA is preseeding stdin (`<<< "2\n"`) — this works for noninteractive commands but immediately closes the remote shell's stdin, making interactive `ssh` sessions unusable.
 
-`calsh` uses a different mechanism: `SSH_ASKPASS_REQUIRE=force` with a temp askpass script. OpenSSH consults the askpass helper for password/passphrase queries even when a TTY is present, but doesn't redirect the user's stdin into ssh. After auth, the user's TTY is attached to the remote shell normally. The trade-off: `calsh` is interactive-friendly but doesn't give you the desktop-alert fallback of `ssh-alert.sh`.
+`calsh` uses a different mechanism: `SSH_ASKPASS_REQUIRE=force` with `duo-askpass`. OpenSSH consults the askpass helper for password/passphrase queries even when a TTY is present, but doesn't redirect the user's stdin into ssh. After auth, the user's TTY is attached to the remote shell normally. The trade-off: `calsh` is interactive-friendly but doesn't give you the desktop-alert fallback of `ssh-alert.sh`.
+
+## Choosing the menu entry
+
+OpenSSH passes the whole Duo prompt, menu included, to the askpass helper. `duo-askpass` picks the first *push* entry whose label has no phone number, because every other entry pushes, calls or texts a real phone. It does not go by position: Duo reorders the menu when a device is added or removed.
+
+When no entry qualifies, or the prompt is something else (a host-key confirmation, a key passphrase), it answers nothing and ssh reports a failed login. `SSH_DUO_OPTION=N` forces an entry; if that entry is a phone, the approver is not started.
+
+The approver starts only after an entry is chosen, so a connection that never shows a Duo prompt never contacts Duo. It approves one push and exits. A second push that happens to be pending was not started by this login and is left alone.
 
 ## Verified push (number challenge) support
 
@@ -95,8 +83,13 @@ The repo deliberately does not randomize the profile per enrollment. Two install
 ~/.duo-headless/
 ├── key.pem          # RSA-2048 private key (mode 600)
 ├── response.json    # activation response: akey, pkey, customer_name, host
+├── hotp_counter     # last HOTP counter used; updated under hotp_counter.lock
 └── .venv/           # python venv with pycryptodome + requests
 ```
+
+Set `DUO_HEADLESS_STATE` to keep the enrollment somewhere else, for example for a second Duo account.
+
+Files are replaced atomically with mode 600, and `duo-headless` refuses a key, enrollment or counter that other users can access. `key.pem` is written only after Duo accepts the activation. A damaged `hotp_counter` is an error, not a restart from 0, because that would repeat codes Duo has already seen.
 
 Loss of `key.pem` or `response.json` means re-enrollment. They are not recoverable from the server. **Do not back these up to public storage.** Do back them up somewhere private if you don't want to deal with re-enrolling every time you reinstall your OS.
 

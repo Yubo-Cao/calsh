@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests and demo recordings: shows a Duo menu through
+# SSH_ASKPASS the way OpenSSH does, then waits for the fake Duo server to see
+# an approval. Runs nothing remotely; prints FAKE_SSH_OUTPUT on success.
+[[ "$1" = "-G" ]] && exit 0
+[[ "$1" = "-O" ]] && exit 255   # no live master: always a cold login
+
+api() { curl -s --cacert "$REQUESTS_CA_BUNDLE" "https://$FAKE_DUO/_test/$1" "${@:2}"; }
+
+answer=$("$SSH_ASKPASS" "(you@login.example.edu) Duo two-factor login for you
+
+Enter a passcode or select one of the following options:
+
+ 1. Duo Push to XXX-XXX-1234
+ 2. Phone call to XXX-XXX-1234
+ 3. Duo Push to iOS
+
+Passcode or option (1-3): ") || { echo "Permission denied (keyboard-interactive)." >&2; exit 255; }
+[[ -n "${FAKE_SSH_LOG:-}" ]] && echo "$answer" >> "$FAKE_SSH_LOG"
+[[ "$answer" = 3 ]] || { echo "a real phone would be ringing now" >&2; exit 255; }
+api push -X POST >/dev/null
+for _ in $(seq 100); do
+    if api state | grep -q '"answer": "approve"'; then
+        printf '%b' "${FAKE_SSH_OUTPUT:-logged in\n}"
+        exit 0
+    fi
+    sleep 0.1
+done
+echo "Permission denied (keyboard-interactive)." >&2
+exit 255

@@ -11,9 +11,8 @@
 #   duo enroll --qr FILE   # enroll via activation-QR screenshot
 #   duo raw <subcmd>...    # pass-through to the underlying duo-headless CLI
 #
-# Auto-prefers ~/.duo-headless/.venv/bin/python because /usr/bin/uv has been
-# observed broken on this CachyOS box. Falls back to the script's uv shebang
-# if no venv exists.
+# Prefers ~/.duo-headless/.venv/bin/python (created by install.sh) and falls
+# back to the script's uv shebang if no venv exists.
 
 set -uo pipefail
 

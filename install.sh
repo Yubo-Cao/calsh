@@ -3,7 +3,7 @@
 #
 # What this does (all reversible — see uninstall.sh equivalents at the bottom):
 #   1. Creates ~/.duo-headless/.venv with pycryptodome + requests.
-#   2. Symlinks bin/duo, bin/duo-approve, bin/duo-headless into ~/.local/bin/.
+#   2. Symlinks bin/duo, duo-approve, duo-askpass and duo-headless into ~/.local/bin/.
 #   3. Optionally symlinks examples/caltech/calsh into ~/.local/bin/ too.
 #
 # It does NOT enroll the device — see docs/ENROLLMENT.md for that step.
@@ -104,7 +104,7 @@ link() {
     say "linked $dst -> $src"
 }
 
-for name in duo duo-approve duo-headless; do
+for name in duo duo-approve duo-askpass duo-headless; do
     link "$bin_src/$name" "$install_dir/$name"
 done
 
@@ -128,7 +128,7 @@ Next steps:
   4. (Caltech users) calsh   # one-command SSH into the HPC login host.
 
 Uninstall:
-  rm -f $install_dir/{duo,duo-approve,duo-headless,calsh}
+  rm -f $install_dir/{duo,duo-approve,duo-askpass,duo-headless,calsh}
   rm -rf $venv_dir
   # Keep ~/.duo-headless/{key.pem,response.json} if you might re-install,
   # otherwise rm them to fully revoke this device locally.

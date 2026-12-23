@@ -52,7 +52,7 @@ The signature is base64-encoded and concatenated as `pkey:signature`, then the w
 
 ## Answering
 
-`POST /push/v2/device/transactions/{urgid}` with `answer=approve` or `answer=deny`. The `txId` header echoes `urgid`. The response's `stat` field is `"OK"` on success.
+`POST /push/v2/device/transactions/{urgid}` with `answer=approve` or `answer=deny`. The `txId` header echoes `urgid`. The response's `stat` field is `"OK"` on success. Errors are reported by type and HTTP status only, since the full message contains the request URL and with it your `akey`.
 
 For verified push there are two sub-flows we support, and one open question:
 
@@ -86,10 +86,12 @@ def _hotp(secret_bytes, counter, digits=6):
 
 Counter is event-based, not time-based. We persist it locally at `~/.duo-headless/hotp_counter`; Duo's server tracks its own counter and accepts codes within roughly a 10-step lookahead window, so the two auto-resync as long as the local counter doesn't sprint ahead of the server. `--resync N` is the manual rewind.
 
+A value is recorded before its code is printed, under a file lock. A crash can skip a value, which the lookahead window absorbs, but never repeats one.
+
 ## What's NOT supported
 
 - **WebAuthn / Security Key auth flows** — totally different protocol.
-- **Multiple accounts in one device** — the device is bound to one Duo account at enrollment time. Re-enroll if you switch. (For multi-account, see [DuoBreak](https://github.com/JesseNaser/DuoBreak), which uses a password-encrypted vault.)
+- **Multiple accounts in one device** — the device is bound to one Duo account at enrollment time. Use a separate `DUO_HEADLESS_STATE` directory per account. (For multi-account, see [DuoBreak](https://github.com/JesseNaser/DuoBreak), which uses a password-encrypted vault.)
 
 ## Security caveats
 

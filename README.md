@@ -2,10 +2,7 @@
 
 > One-command SSH into Caltech HPC with the Duo step handled silently. Built on a generalist headless-Duo-Mobile CLI for Linux, with desktop notifications and verified-push (number challenge) support.
 
-```
-$ calsh
-$ # ...you are now on login.hpc.caltech.edu. No phone tap. No prompt.
-```
+![calsh: SSH through Duo, your phone stays in your pocket](docs/assets/cover.png)
 
 If you SSH into a Duo-protected host a dozen times a day, [calsh](examples/caltech/calsh) is what you want.
 
@@ -18,18 +15,23 @@ A small toolkit that turns your Linux desktop into a registered Duo Mobile devic
 - **`calsh`** — Caltech HPC SSH wrapper. The headline command.
 - **`duo`** — generalist Linux desktop wrapper. Subcommands: `listen` (interactive notifier), `approve`, `deny`, `passcode` (HOTP code generator for "type the code" prompts), `status`, `enroll`.
 - **`duo-approve`** — bounded single-shot auto-approver, the building block under `calsh` and similar SSH wrappers.
+- **`duo-askpass`** — answers ssh's Duo menu with the headless device, never a phone, then starts `duo-approve`.
 - **`duo-headless`** — the Python CLI that speaks Duo's v2 push protocol.
 
 It is **not a daemon.** It is bounded and on-demand. See [why](examples/systemd/README.md).
 
 ## Demo
 
-**Caltech HPC, one command:**
+![Terminal recording: duo status, calsh running squeue after a cold login, and duo passcode](docs/assets/demo.gif)
+
+<sub>Real tool output, recorded against the [fake Duo server](tests/fake_duo.py) used by the tests; the SSH login is simulated.</sub>
+
+**It answers the menu, not a position in it.** The order of a Duo menu changes when you add or remove a device, so a fixed "option 2" can end up calling your phone. `calsh` picks the push entry that has no phone number, and answers nothing if there isn't one:
 
 ```
-$ calsh 'squeue -u $USER'
-JOBID PARTITION  NAME     ST   TIME  NODES NODELIST(REASON)
-...
+ 1. Duo Push to XXX-XXX-1234
+ 2. Phone call to XXX-XXX-1234
+ 3. Duo Push to iOS               <- this machine
 ```
 
 **Generalist desktop UX, any Duo deployment:**
@@ -47,7 +49,7 @@ Duo has two verified-push variants. `duo listen` handles both:
 
 1. **Code shown on the device (number-match)** — the push includes a 3-digit code; the notification body renders it boldly so you can confirm it matches the originating site before clicking Approve:
 
-   > **Code: 47**
+   > **Code: 447**
    > app: Caltech HPC
    > host: login.hpc.caltech.edu
 
@@ -58,7 +60,7 @@ Duo has two verified-push variants. `duo listen` handles both:
 
    You read the code off the browser, type it in, hit OK. `duo listen` POSTs `approve` with the code under the right Duo parameter names. Cancel → deny.
 
-You can also bypass the prompt with `duo approve --code 47` if you already know it.
+You can also bypass the prompt with `duo approve --code 447` if you already know it.
 
 **HOTP passcode (for "type a code" prompts):**
 
@@ -70,7 +72,15 @@ $ duo passcode
 counter=12; Duo accepts a window of ~10 codes ahead, so a missed code auto-resyncs the next time you authenticate
 ```
 
-Counter is persisted in `~/.duo-headless/hotp_counter`. If it drifts ahead of the server (you generated codes without using them and then generated >10 more), `duo passcode --resync N` rewinds the local counter. `--peek` shows the next code without advancing.
+Counter is persisted in `~/.duo-headless/hotp_counter`. If it drifts ahead of the server (you generated codes without using them and then generated >10 more), `duo passcode --resync N` rewinds the local counter. `--peek` shows the next code without advancing. Updates are locked and atomic, so two terminals never hand out the same code.
+
+**Approve only the login you expect:**
+
+`duo-approve` answers one push and exits. To make it ignore everything except one service, pass `--expect-host` or `--expect-app`; anything else stays pending:
+
+```
+duo-approve 60 2 --expect-host login.example.edu
+```
 
 ## Install
 
@@ -81,7 +91,7 @@ cd ~/projects/calsh
 ```
 
 `install.sh` will:
-- Symlink `bin/duo`, `bin/duo-approve`, `bin/duo-headless` into `~/.local/bin/`.
+- Symlink `bin/duo`, `bin/duo-approve`, `bin/duo-askpass`, `bin/duo-headless` into `~/.local/bin/`.
 - Symlink `examples/caltech/calsh` into `~/.local/bin/` (only if `--with-caltech` or you say yes when prompted).
 - Create `~/.duo-headless/.venv` and install `pycryptodome` + `requests` into it.
 
@@ -120,6 +130,7 @@ calsh/
 ├── bin/                     — generic, install-target
 │   ├── duo                  — desktop wrapper (listen/approve/deny/status/enroll)
 │   ├── duo-approve          — single-shot bounded approver
+│   ├── duo-askpass          — picks the headless device in ssh's Duo menu
 │   └── duo-headless         — Python CLI (v2 push protocol)
 ├── examples/
 │   ├── caltech/             — Caltech HPC integration
@@ -129,7 +140,9 @@ calsh/
 │   │   └── README.md
 │   └── systemd/             — "we deliberately don't ship a daemon"
 │       └── README.md
+├── tests/                   — end-to-end tests against a fake Duo server
 └── docs/
+    ├── assets/              — cover, demo, and the script that renders them
     ├── ARCHITECTURE.md      — the pieces and why they're shaped this way
     ├── ENROLLMENT.md        — first-time setup walkthrough
     └── PROTOCOL.md          — Duo v2 push protocol notes + credits
@@ -144,6 +157,8 @@ Protocol implementation owes a lot to:
 If you like this repo, star theirs too. They did the protocol archaeology.
 
 ## Contributing
+
+Run the tests with `uv run --no-project --with pytest --with pycryptodome --with requests pytest`. They need `openssl` and `curl`, and never contact Duo.
 
 Issues and PRs welcome, especially:
 

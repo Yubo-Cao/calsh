@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8">
+<!-- Source of ../cover.png (1280x640, GitHub's social preview size). See render.py. -->
+<style>
+*{box-sizing:border-box;margin:0}
+body{width:1280px;height:640px;overflow:hidden;background:#15110e;color:#f6efe6;font-family:"Geist",sans-serif;position:relative}
+.rings{position:absolute;left:0;top:0}
+.left{position:absolute;left:72px;top:0;bottom:0;width:450px;display:flex;flex-direction:column;justify-content:center}
+h1{font:700 128px/1 "Geist Mono",monospace;letter-spacing:-9px;margin-left:-6px}
+h1 i{display:inline-block;width:20px;height:98px;background:#ff6c0c;margin-left:20px;vertical-align:-10px}
+p{font-size:31px;line-height:1.32;margin-top:30px;letter-spacing:-.4px}
+small{display:block;font:400 17px/1.6 "Geist Mono",monospace;color:#a4978a;margin-top:32px}
+.term{position:absolute;left:572px;top:92px;width:640px;border-radius:14px;background:#211b17;border:1px solid #3d332b;box-shadow:0 30px 70px #0009;font:400 18px/1.72 "Geist Mono",monospace;overflow:hidden}
+.bar{height:42px;border-bottom:1px solid #342b24;display:flex;gap:9px;align-items:center;padding-left:18px}
+.bar b{width:12px;height:12px;border-radius:50%;background:#4d4138}
+pre{font:inherit;padding:20px 26px 104px;color:#d9cdc0}
+.p{color:#ff6c0c}.d{color:#85786c}
+.pick{display:block;margin:2px -26px;padding:3px 26px;background:#ff6c0c;color:#1a0f07;font-weight:600}
+.pick span{float:right;font-weight:500}
+.note{position:absolute;left:742px;top:434px;width:430px;border-radius:14px;background:#f6efe6;color:#241a12;padding:19px 22px;box-shadow:0 22px 50px #000b;font-size:17px;line-height:1.45}
+.note strong{font-size:18px}.note em{font:600 17px "Geist Mono",monospace}
+.btn{display:flex;gap:10px;margin-top:14px}
+.btn span{flex:1;text-align:center;padding:8px;border-radius:8px;background:#e5d9ca;font-weight:500}
+.btn span:first-child{background:#ff6c0c;color:#1a0f07;font-weight:600}
+</style>
+<svg class="rings" width="1280" height="640" fill="none" stroke="#ff6c0c">
+<g id="r"></g></svg>
+<div class="left"><h1>calsh<i></i></h1>
+<p>SSH through Duo.<br>Your phone stays in your pocket.</p>
+<small>headless Duo Mobile for Linux<br>push · verified push · HOTP</small></div>
+<div class="term"><div class="bar"><b></b><b></b><b></b></div><pre><span class="p">$</span> calsh
+<span class="d">Duo two-factor login for you</span>
+
+<span class="d"> 1. Duo Push to XXX-XXX-1234</span>
+<span class="d"> 2. Phone call to XXX-XXX-1234</span>
+<span class="pick"> 3. Duo Push to iOS<span>this machine</span></span>
+<span class="p">[you@login1 ~]$</span> </pre></div>
+<div class="note"><strong>Duo push: Example HPC</strong><br><em>Code: 447</em><br>host: login.example.edu
+<div class="btn"><span>Approve</span><span>Deny</span></div></div>
+<script>
+let s="";for(let i=0;i<9;i++)s+=`<circle cx="1280" cy="640" r="${150+i*95}" opacity="${.30-i*.03}"/>`;
+document.getElementById("r").innerHTML=s;
+</script>

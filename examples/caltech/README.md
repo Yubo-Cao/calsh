@@ -35,19 +35,19 @@ calsh -L 8888:localhost:8888         # port forward, any ssh flags work
 calsh -t hpc-89-37.cm.cluster htop   # passes through to ssh
 ```
 
-The first invocation in a window triggers a Duo push that `duo-approve` handles in the background; subsequent invocations within `ControlPersist` reuse the existing channel and skip Duo entirely. `calsh` checks `ssh -O check caltech` up-front and exec's straight to ssh when a master is alive — no `duo-approve` spawn, no Duo API hits, just the multiplexed connection.
+The first invocation in a window triggers a Duo push that `duo-approve` handles in the background; subsequent invocations within `ControlPersist` reuse the existing channel and skip Duo entirely. `calsh` checks `ssh -O check caltech` up-front and exec's straight to ssh (`ControlMaster=no`) when a master is alive — no `duo-approve` spawn, no Duo API hits, just the multiplexed connection.
 
-### ControlMaster gotcha
+### Minimizing Duo invocations on SSH
 
-If you find that *every* `calsh` invocation triggers a fresh Duo push (instead of just the first one of the day), the most common cause is that the ControlPath parent directory doesn't exist. OpenSSH **silently** falls back to non-multiplexed mode when it can't open the socket file's parent — no warning, no error, just a fresh handshake every time. With a Duo-gated host that means a fresh push every time, which is exactly the path to getting your account flagged.
+Four small OpenSSH practices make the difference between **one push per day** and hammering Duo by accident:
 
-Fix:
-
-```
-mkdir -p ~/.ssh/cm && chmod 700 ~/.ssh/cm
-```
-
-`calsh` does this `mkdir -p` itself before each invocation now, so if you're using the wrapper from this repo it's not a worry. But if you copy the SSH config into a context where you're using plain `ssh`, make sure the directory exists.
+1. **Ensure the `ControlPath` parent directory exists (`chmod 700`).** OpenSSH **silently** falls back to non-multiplexed mode when it can't create the socket file's parent — no warning, no error, just a fresh Duo push on every invocation. `calsh` runs `mkdir -p -m 700` automatically; plain `ssh` does not:
+   ```
+   mkdir -p -m 700 ~/.ssh/cm
+   ```
+2. **Serialize cold master creation with `flock`.** If several terminals, editor tasks, or scripts run `calsh` at the same time before a master exists, they would otherwise all miss `ssh -O check` and fire N simultaneous Duo pushes. When `ControlPath` and `ControlPersist` are enabled, `calsh` takes an exclusive lock on `<ControlPath>.lock`, re-checks `ssh -O check`, starts one background master (`ssh -fN`), and lets every caller attach as a multiplexed client.
+3. **Fail fast on dead TCP and rejected auth.** `ServerAliveInterval 15` + `ServerAliveCountMax 4` drops a half-open master ~60 s after a VPN reconnect or sleep instead of hanging clients for 20 minutes; `NumberOfPasswordPrompts 1` + `ConnectionAttempts 1` keeps OpenSSH from retrying keyboard-interactive auth and triggering back-to-back pushes on failure.
+4. **Fail closed in automated channel clients.** Scripts or MCP/agent callers that expect an existing master should pass `-o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false` so a vanished master returns an error instead of silently opening an unguarded MFA connection.
 
 A useful sanity check:
 

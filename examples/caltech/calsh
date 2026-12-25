@@ -13,18 +13,22 @@
 #      push. This is the steady state when ControlMaster+ControlPersist are
 #      set up correctly: ONE push per ControlPersist window (e.g. one per
 #      day with `ControlPersist 24h`), zero on every subsequent calsh.
-#   1. Slow path — no live master, so we run `ssh caltech "$@"` with
-#      SSH_ASKPASS set to bin/duo-askpass. SSH_ASKPASS_REQUIRE=force makes
-#      OpenSSH route the Duo "Passcode or option" menu through it without
-#      touching stdin, so your TTY stays attached for the interactive shell.
-#   2. duo-askpass picks the push entry that has no phone number (the headless
+#   1. Serialized cold master — when ControlPath + ControlPersist are active
+#      and no master is running yet, we acquire an exclusive flock on
+#      `<ControlPath>.lock` and re-check `ssh -O check` before authenticating.
+#      Concurrent terminals or scripts therefore trigger ONE Duo push instead
+#      of racing and firing N simultaneous pushes. The background master is
+#      started with `-fN`, `ClearAllForwardings=yes`, `NumberOfPasswordPrompts=1`,
+#      and `ConnectionAttempts=1`, then this process attaches as a normal
+#      multiplexed client (`ControlMaster=no`).
+#   2. Slow path (no ControlPersist or no flock) — runs `ssh caltech "$@"`
+#      directly with SSH_ASKPASS set to bin/duo-askpass and
+#      SSH_ASKPASS_REQUIRE=force so OpenSSH routes the Duo menu through
+#      duo-askpass without touching stdin.
+#   3. duo-askpass picks the push entry that has no phone number (the headless
 #      device, wherever it sits in the menu) and only then starts one bounded
 #      `duo-approve`, which approves a single push or gives up after 60 s.
 #      If there is no such entry it answers nothing: your phone never rings.
-#   We also `mkdir -p` the ControlPath directory if it doesn't exist —
-#   without it OpenSSH silently falls back to non-multiplexed mode and you
-#   get a fresh Duo push on every connection (which is how accounts get
-#   flagged).
 #
 # Env knobs:
 #   SSH_DUO_OPTION   — force a Duo menu number; 1 is usually your real phone.
@@ -36,22 +40,23 @@
 
 set -uo pipefail
 
-# Make sure the ControlMaster socket dir exists; missing dir causes OpenSSH
-# to silently fall back to non-multiplexed mode (every connection re-triggers
-# Duo). This single mkdir is the difference between "one push per day" and
-# "one push per ssh invocation" — see the postmortem at the bottom of the
-# Caltech example README.
-cm_path=$(ssh -G caltech 2>/dev/null | awk '/^controlpath /{print $2; exit}')
-if [[ -n "$cm_path" ]]; then
+# Inspect the resolved SSH config once.
+ssh_cfg=$(ssh -G caltech 2>/dev/null || true)
+cm_path=$(awk '/^controlpath /{print $2; exit}' <<< "$ssh_cfg")
+cm_persist=$(awk '/^controlpersist /{print $2; exit}' <<< "$ssh_cfg")
+if [[ -n "$cm_path" && "$cm_path" != "none" ]]; then
+    cm_path="${cm_path/#\~/$HOME}"
     cm_dir=$(dirname "$cm_path")
-    [[ -d "$cm_dir" ]] || mkdir -p "$cm_dir"
+    # Missing ControlPath parent dir makes OpenSSH silently fall back to
+    # non-multiplexed mode (a fresh Duo push on every connection).
+    [[ -d "$cm_dir" ]] || mkdir -p -m 700 "$cm_dir"
 fi
 
 # Fast path: if a multiplex master is already alive, skip the Duo machinery
-# entirely. The kernel will hand this ssh to the existing master, no auth
-# happens, no Duo push fires, and we don't pointlessly hit the Duo API.
+# entirely. The kernel hands this ssh to the existing master — no auth, no
+# Duo push, no Duo API hits.
 if ssh -O check caltech 2>/dev/null; then
-    exec ssh caltech "$@"
+    exec ssh -o ControlMaster=no caltech "$@"
 fi
 
 # Slow path: cold connection, which will show a Duo prompt. Prefer the helper
@@ -64,8 +69,42 @@ if [[ -z "$askpass" ]]; then
     exit 2
 fi
 
+# When ControlMaster persistence is enabled and flock is available, serialize
+# cold master creation across concurrent calsh invocations so a burst of
+# simultaneous connections triggers only ONE Duo push.
+if [[ -n "$cm_path" && "$cm_path" != "none" && -n "$cm_persist" && "$cm_persist" != "no" ]] \
+   && command -v flock >/dev/null 2>&1; then
+    lock_wait=$(( ${SSH_DUO_TIMEOUT:-60} + 30 ))
+    (
+        umask 077
+        exec 9>"${cm_path}.lock"
+        if ! flock -w "$lock_wait" 9; then
+            echo "calsh: timed out waiting for ControlMaster lock (${cm_path}.lock)" >&2
+            exit 255
+        fi
+        # Re-check inside the lock: another process may have just established the master.
+        if ssh -O check caltech 2>/dev/null; then
+            exit 0
+        fi
+        env \
+            DISPLAY="${DISPLAY:-:0}" \
+            SSH_ASKPASS="$askpass" \
+            SSH_ASKPASS_REQUIRE=force \
+            ssh -fN \
+                -o ControlMaster=auto \
+                -o NumberOfPasswordPrompts=1 \
+                -o ConnectionAttempts=1 \
+                -o ClearAllForwardings=yes \
+                caltech </dev/null
+    ) || exit $?
+    exec ssh -o ControlMaster=no caltech "$@"
+fi
+
 exec env \
     DISPLAY="${DISPLAY:-:0}" \
     SSH_ASKPASS="$askpass" \
     SSH_ASKPASS_REQUIRE=force \
-    ssh caltech "$@"
+    ssh \
+        -o NumberOfPasswordPrompts=1 \
+        -o ConnectionAttempts=1 \
+        caltech "$@"

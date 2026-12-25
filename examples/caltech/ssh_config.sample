@@ -13,11 +13,21 @@ Host caltech
     #
     # CRITICAL: ~/.ssh/cm/ must exist! OpenSSH silently falls back to
     # non-multiplexed mode if the ControlPath parent directory is missing.
-    # Run once: `mkdir -p ~/.ssh/cm && chmod 700 ~/.ssh/cm`
+    # Run once: `mkdir -p -m 700 ~/.ssh/cm`
     # (calsh does this mkdir for you, but plain `ssh` does not.)
     ControlMaster auto
     ControlPath ~/.ssh/cm/%r@%h:%p
     ControlPersist 24h
+
+    # Detect a dead TCP connection (e.g. VPN reconnect or laptop sleep) in ~1 min
+    # instead of letting a stale master hang clients for 20+ min.
+    ServerAliveInterval 15
+    ServerAliveCountMax 4
+
+    # Never loop keyboard-interactive prompts or retry a failed handshake: a
+    # rejected login should fail once instead of firing repeat Duo pushes.
+    NumberOfPasswordPrompts 1
+    ConnectionAttempts 1
 
 # Compute nodes hop through the login host. Only succeeds when you have an
 # active job on the target node (pam_slurm_adopt gate). Auth re-uses the

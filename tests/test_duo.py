@@ -228,3 +228,43 @@ def test_calsh_can_leave_the_push_to_the_user(box):
     box.enroll()
     box.run(ROOT / "examples/caltech/calsh", SSH_DUO_APPROVE="0")
     assert box.server.polls == 0 and box.server.answers == []
+
+
+def test_concurrent_calsh_triggers_one_duo_push(box):
+    """Concurrent cold calsh invocations serialize on flock and authenticate once."""
+    box.enroll()
+    cm_path = box.home / ".ssh/cm/user@login.example.edu:22"
+    marker = box.home / "master.alive"
+    wrapper = box.home / "fake/ssh"
+    wrapper.write_text(f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" = "-G" ]]; then
+    printf 'controlpath %s\\ncontrolpersist 86400\\n' "{cm_path}"
+    exit 0
+fi
+if [[ "$1" = "-O" && "$2" = "check" ]]; then
+    [[ -f "{marker}" ]] && exit 0 || exit 255
+fi
+if [[ "$1" = "-fN" ]]; then
+    sleep 0.2
+    "{ROOT / 'tests/fake_ssh'}" "$@" >/dev/null
+    touch "{marker}"
+    exit 0
+fi
+if [[ -f "{marker}" ]]; then
+    printf 'multiplexed %s\\n' "${{@: -1}}"
+    exit 0
+fi
+exit 255
+""")
+    wrapper.chmod(0o755)
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(
+            lambda i: box.run(ROOT / "examples/caltech/calsh", f"cmd-{i}"),
+            range(4),
+        ))
+    assert all(r.returncode == 0 for r in results), [r.stderr for r in results]
+    assert sorted(r.stdout.strip() for r in results) == [f"multiplexed cmd-{i}" for i in range(4)]
+    assert len(box.server.answers) == 1
+    assert (box.home / "ssh.log").read_text().splitlines() == ["3"]
+

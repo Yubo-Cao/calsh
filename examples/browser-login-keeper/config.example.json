@@ -1,0 +1,27 @@
+{
+  "cdp": "http://127.0.0.1:9222",
+  "browser_context": "default",
+  "check_interval_minutes": 120,
+  "hosts": {
+    "idp": "idp.example.edu",
+    "duo": "^api-[a-z0-9-]+\\.duosecurity\\.com$"
+  },
+  "login": {
+    "username_command": ["op", "item", "get", "University SSO", "--fields", "label=username"],
+    "password_command": ["op", "item", "get", "University SSO", "--fields", "label=password", "--reveal"]
+  },
+  "duo": {
+    "command": ["duo", "passcode"],
+    "prefer_passkey": true,
+    "passkey_item": "University SSO",
+    "passkey_timeout_seconds": 20
+  },
+  "checks": [
+    {
+      "site": "canvas",
+      "url": "https://canvas.example.edu/",
+      "ok": { "host": "canvas.example.edu", "not_path": "^/login" },
+      "extension_fallback": true
+    }
+  ]
+}

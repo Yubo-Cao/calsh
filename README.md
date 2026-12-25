@@ -112,6 +112,13 @@ Earlier iterations of this tool ran as a systemd user service polling Duo every 
 
 The current architecture polls only when you've actually triggered an auth event — typing `calsh`, running `duo listen` before clicking a login button, etc. Total request volume against Duo's endpoint becomes proportional to your actual login activity, which is what a real Duo Mobile device generates. No flagging, no spam, no risk to the account.
 
+## Reducing Duo invocations (SSH + Browser)
+
+Even with on-demand approval, minimizing how often Duo is invoked at all is the best defense against rate limits and anomaly flags:
+
+- **SSH (`examples/caltech/`):** Keep a single multiplexed `ControlMaster` alive for `ControlPersist 24h`, serialize cold master startup with `flock` + a post-lock `ssh -O check` so concurrent terminals/scripts fire **one** push instead of N, use `ServerAliveInterval 15` / `ServerAliveCountMax 4` so dead masters clear in ~1 min, and set `NumberOfPasswordPrompts 1` / `ConnectionAttempts 1` so failed handshakes never loop pushes. Automated channel clients should fail closed with `-o ControlMaster=no -o BatchMode=yes -o ProxyCommand=false`.
+- **Browser (`examples/browser-login-keeper/`):** Register a **1Password passkey** in your Duo Device Management portal and answer Duo Universal Prompt via WebAuthn passkey + *Trust this browser* instead of Duo Push or `duo passcode`. [`examples/browser-login-keeper/`](examples/browser-login-keeper/README.md) works against any standard Chrome / Chromium started with `--remote-debugging-port=9222` (no custom browser build, zero npm dependencies), handles background-tab 1Password OOPIF quirks without stealing focus, cuts browser Duo Mobile / HOTP calls to **zero** when 1Password is unlocked, and falls back to `duo passcode` only when passkey is unavailable.
+
 ## Security
 
 Treat `~/.duo-headless/key.pem` like an SSH private key. Anyone with it can answer Duo pushes as you. Detailed caveats in [`docs/PROTOCOL.md`](docs/PROTOCOL.md#security-caveats).
@@ -133,8 +140,9 @@ calsh/
 │   ├── duo-askpass          — picks the headless device in ssh's Duo menu
 │   └── duo-headless         — Python CLI (v2 push protocol)
 ├── examples/
+│   ├── browser-login-keeper/ — stock Chrome/Chromium CDP keeper (1Password passkey-first for Duo, passcode fallback)
 │   ├── caltech/             — Caltech HPC integration
-│   │   ├── calsh            — the ergonomic SSH wrapper
+│   │   ├── calsh            — the ergonomic SSH wrapper (ControlMaster + flock serialization)
 │   │   ├── ssh-alert.sh     — heavier alt with desktop-alert fallback
 │   │   ├── ssh_config.sample
 │   │   └── README.md
@@ -159,7 +167,7 @@ If you like this repo, star theirs too. They did the protocol archaeology.
 
 ## Contributing
 
-Run the tests with `uv run --no-project --with pytest --with pycryptodome --with requests pytest`. They need `openssl` and `curl` (and `oathtool` for the TOTP test), and never contact Duo.
+Run the Python tests with `uv run --no-project --with pytest --with pycryptodome --with requests pytest` (needs `openssl` and `curl`, plus `oathtool` for the TOTP test), and the browser keeper tests with `node --test examples/browser-login-keeper/tests/test_keeper.mjs`. Neither suite contacts Duo.
 
 Issues and PRs welcome, especially:
 

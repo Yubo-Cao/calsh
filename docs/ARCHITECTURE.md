@@ -25,7 +25,8 @@ Instead, every entry point in the diagram above is **explicitly invoked** by som
 - **`duo-approve` is bash** so it can be invoked from askpass helpers and other shell glue.
 - **`duo-askpass` is Python, standard library only**, because it parses the Duo menu. It runs on the system `python3`, without the venv.
 - **`duo` is bash** so the user-facing top-level command stays light and uniform with the rest of the tooling. It dispatches to `duo-headless` subcommands behind the scenes.
-- **`calsh` is bash** because all it does is check for a live ControlMaster and `exec ssh` with the right environment.
+- **`calsh` is bash** because all it does is check for a live ControlMaster, serialize cold master creation with `flock` when `ControlPersist` is enabled (preventing duplicate Duo pushes on concurrent starts), and `exec ssh` with the right environment.
+- **`examples/browser-login-keeper/` is zero-dependency Node.js (22+)** talking standard Chrome DevTools Protocol to stock Chrome/Chromium (`--remote-debugging-port=9222`), preferring a local 1Password WebAuthn passkey + *Trust this browser* on Duo Universal Prompt so web logins invoke Duo Mobile zero times and fall back to `duo passcode` only when needed.
 
 ## TTY-safe interactive auth
 
